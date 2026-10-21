@@ -57,7 +57,7 @@ describe.skipIf(!databaseUrl)("setup recipes on requests", () => {
 
   afterEach(async () => {
     if (client)
-      await client`TRUNCATE machine_execs, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests`;
+      await client`TRUNCATE services, machine_execs, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests`;
   });
 
   afterAll(async () => {
@@ -105,7 +105,14 @@ describe.skipIf(!databaseUrl)("setup recipes on requests", () => {
         recipeId: "minecraft_java",
         eulaAccepted: false,
       },
+      // Valheim needs a 4 GB plan (minMemoryMb), Container Small has 2 GB.
       { planId: "container-small", recipeId: "valheim" },
+      {
+        planId: "container-small",
+        recipeId: "minecraft_paper",
+        eulaAccepted: false,
+      },
+      { planId: "container-small", recipeId: "minecraft_fabric" },
       { planId: "container-small", recipeId: "code_server" },
       { planId: "container-small", recipeId: "minecraft_bedrock" },
       { planId: "container-small", recipeId: "minecraft" },
@@ -164,7 +171,7 @@ describe.skipIf(!databaseUrl)("setup recipes on requests", () => {
       const stored = await storedSetup(created.id);
       expect(stored.recipe_id).toBeNull();
       expect(stored.eula_accepted_at).toBeNull();
-      await client`TRUNCATE machine_execs, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests`;
+      await client`TRUNCATE services, machine_execs, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests`;
     }
   });
 

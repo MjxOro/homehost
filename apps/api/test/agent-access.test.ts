@@ -107,7 +107,7 @@ describe.skipIf(!databaseUrl)(
       finish = defaultFinish;
       seen.length = 0;
       await client`UPDATE users SET account_status = 'approved' WHERE id = 'bob'`;
-      await client`TRUNCATE machine_execs, access_tokens, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests`;
+      await client`TRUNCATE services, machine_execs, access_tokens, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests`;
     });
 
     afterAll(async () => {

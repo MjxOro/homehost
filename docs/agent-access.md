@@ -94,9 +94,13 @@ command killed at its timeout returns `200` with `timedOut: true` and
 
 1. The API inserts one `queued` row: the command, or the file path plus the
    input bytes, `timeout_ms`, and `max_bytes` (the per-stream output cap for
-   commands, the read cap for files). It holds the token's row lock while it
-   counts active rows, so the concurrency cap can't be raced. The insert
-   trigger sends `NOTIFY machine_execs`.
+   commands, the read cap for files). It holds the owner's row lock while it
+   counts active rows, so the concurrency cap can't be raced: the token row
+   for token operations (4 per token), the user row for panel operations
+   (`token_id` NULL, 4 per user; managed services and game settings, see
+   docs/services.md). Both go through `executeExec` in
+   `apps/api/src/domain/agent-access.ts`. The insert trigger sends
+   `NOTIFY machine_execs`.
 2. The worker's exec pool (`WORKER_EXEC_CONCURRENCY` loops, default 8,
    separate from the serial provisioning loop so a long build never blocks
    agents) claims the oldest queued row:
@@ -117,6 +121,11 @@ command killed at its timeout returns `200` with `timedOut: true` and
    with a 1-second re-read as the fallback, until `timeout_ms + 15s`. If the
    row is still queued at that point, the API fails it as `expired` so a
    late worker never runs it.
+
+Panel rows are the same rows with no token: the worker cannot tell them
+apart. When their cap is full the panel routes answer `429 ops_busy`. An
+asynchronous deploy keeps its row's ID on the service and is settled from that
+row on every read, so it survives API restarts.
 
 Error codes never contain guest output. On worker startup, `running` rows
 fail with `worker_restarted`, and queued rows older than 10 minutes fail

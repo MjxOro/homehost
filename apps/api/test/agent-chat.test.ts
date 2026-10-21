@@ -207,6 +207,10 @@ describe.skipIf(!databaseUrl)("agent chat", () => {
       "propose_server",
       "server_status",
       "list_my_servers",
+      "inspect_repo",
+      "propose_service",
+      "read_game_config",
+      "propose_config_change",
     ]);
     const [run] =
       await client`SELECT * FROM agent_runs WHERE user_id=${user.id}`;

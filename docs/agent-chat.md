@@ -46,7 +46,7 @@ the alpha Jev decisions API does not have verified support for that option.
 
 The server pins `deepseek/deepseek-v4.1-flash`, low reasoning, 2,000 output
 tokens, nonparallel tool calls and the provider data-collection deny policy.
-It exposes exactly four tools:
+It exposes exactly eight tools:
 
 | Tool                                     | Behavior                                                                                                                    |
 | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
@@ -54,6 +54,14 @@ It exposes exactly four tools:
 | `propose_server(name, planId, recipeId)` | Validates name, available plan, account tier, installable/fitting recipe and current quota; writes only a proposal message. |
 | `server_status(requestId)`               | Reads only a request belonging to this user, with status, setup state, address and login command.                           |
 | `list_my_servers()`                      | Reads up to 20 of the user's undeleted requests with those same public fields.                                              |
+| `inspect_repo(url)`                      | GitHub only (`api.github.com`, `raw.githubusercontent.com`), 5 s timeout, bounded: default branch, languages, root files, README head, `package.json` scripts and dependency names, requirements, example-env variable names (values are never read), Dockerfile/compose presence. |
+| `propose_service(requestId, spec)`       | Validates `spec` like `POST /api/requests/:id/services` plus box ownership, runtime recipe, finished setup, name and the 5-service limit; writes only a proposal message (`serviceProposal`). |
+| `read_game_config(requestId)`            | Reads the typed settings of a running game server through the box; secret fields are omitted from the result.                |
+| `propose_config_change(requestId, values)` | Validates against `GAME_CONFIGS`; refuses secret fields; writes only a proposal message (`configProposal`).                 |
+
+`server_status` and `list_my_servers` also return the box's services as
+`services: [{id, name, status, error, missingEnv}]`; env values are never
+read, so there are none to show.
 
 No tool creates infrastructure or runs commands. The proposal card's Create
 it button calls the existing `POST /api/requests`, with its proposal message
@@ -61,6 +69,17 @@ ID. That endpoint verifies ownership and the exact proposed configuration,
 then repeats tier, recipe, EULA and locked quota checks. Only this user action
 links the proposal to a new request. Repeated clicks return the linked request
 without creating another one. Minecraft requires the existing EULA checkbox.
+
+The same boundary holds for services and settings (docs/services.md). A
+service card's Add it calls `POST /api/requests/:id/services` and a settings
+card's Apply calls `PUT /api/requests/:id/config`, each with the proposal
+message ID. The route checks that the message is a successful tool result of
+this user's own conversation for that tool and box, and that the body equals
+the proposed spec or values (`400 proposal_mismatch` otherwise), then runs its
+normal validation. Tokens and passwords are never typed into chat or placed in
+a proposal: the card shows secure fields that post straight to
+`PUT /api/services/:id/env`. The agent still never runs a command and never
+sees an env value.
 
 Progress comes from request/activity data, using the same timeline and ready
 details as the server progress page. Polling is 2.5 seconds while active and

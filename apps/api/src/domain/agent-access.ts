@@ -41,13 +41,18 @@ export class AmbiguousMachine extends Data.TaggedError(
   "AmbiguousMachine",
 )<{}> {}
 export class ExecBusy extends Data.TaggedError("ExecBusy")<{}> {}
+/** The worker finished the operation as failed; `row.error` is its code. */
+export class ExecFailed extends Data.TaggedError("ExecFailed")<{
+  row: ExecRow;
+}> {}
+export class ExecTimeout extends Data.TaggedError("ExecTimeout")<{}> {}
 
 export interface AuthenticatedToken {
   token: AccessTokenRow;
   user: PortalUser;
 }
 
-const withDb = <A>(run: (db: Database) => Promise<A>) =>
+export const withDb = <A>(run: (db: Database) => Promise<A>) =>
   Effect.flatMap(DatabaseTag, (db) =>
     Effect.tryPromise({
       try: () => run(db),
@@ -249,15 +254,29 @@ export type ExecOperation =
   | { op: "read_file"; path: string }
   | { op: "write_file"; path: string; input: Buffer; fileMode: number | null };
 
+/** Active panel operations (token_id NULL) one user may have in flight. */
+export const EXEC_CONCURRENCY_PER_USER_PANEL = 4;
+
 /**
- * Locks the token row while counting its active operations, so concurrent
- * calls cannot exceed the per-token cap. The id is chosen by the caller so it
- * can subscribe to the completion notification before the row exists.
+ * Who an operation runs for. Agent tokens carry their id and share the
+ * per-token cap; panel operations (managed services, game settings) carry
+ * none and share a per-user cap.
+ */
+export interface ExecOwner {
+  userId: string;
+  tokenId: string | null;
+}
+
+/**
+ * Locks the owner's token row (or the user row for panel operations) while
+ * counting active operations, so concurrent calls cannot exceed the cap. The
+ * id is chosen by the caller so it can subscribe to the completion
+ * notification before the row exists.
  */
 export const enqueueExec = (input: {
   id: string;
-  token: AccessTokenRow;
-  machine: MachineRow;
+  owner: ExecOwner;
+  machineId: string;
   operation: ExecOperation;
   maxBytes: number;
   timeoutMs: number;
@@ -265,25 +284,40 @@ export const enqueueExec = (input: {
   Effect.flatMap(
     withDb((db) =>
       db.transaction(async (tx) => {
-        await tx.execute(
-          sql`SELECT 1 FROM access_tokens WHERE id = ${input.token.id} FOR UPDATE`,
-        );
+        const { owner } = input;
+        if (owner.tokenId) {
+          await tx.execute(
+            sql`SELECT 1 FROM access_tokens WHERE id = ${owner.tokenId} FOR UPDATE`,
+          );
+        } else {
+          await tx.execute(
+            sql`SELECT 1 FROM users WHERE id = ${owner.userId} FOR UPDATE`,
+          );
+        }
         const [active] = await tx
           .select({ n: count() })
           .from(schema.machineExecs)
           .where(
             and(
-              eq(schema.machineExecs.tokenId, input.token.id),
+              owner.tokenId
+                ? eq(schema.machineExecs.tokenId, owner.tokenId)
+                : and(
+                    eq(schema.machineExecs.userId, owner.userId),
+                    isNull(schema.machineExecs.tokenId),
+                  ),
               inArray(schema.machineExecs.status, ["queued", "running"]),
             ),
           );
-        if ((active?.n ?? 0) >= EXEC_CONCURRENCY_PER_TOKEN) return false;
+        const cap = owner.tokenId
+          ? EXEC_CONCURRENCY_PER_TOKEN
+          : EXEC_CONCURRENCY_PER_USER_PANEL;
+        if ((active?.n ?? 0) >= cap) return false;
         const operation = input.operation;
         await tx.insert(schema.machineExecs).values({
           id: input.id,
-          requestId: input.machine.id,
-          userId: input.token.userId,
-          tokenId: input.token.id,
+          requestId: input.machineId,
+          userId: owner.userId,
+          tokenId: owner.tokenId,
           op: operation.op,
           command: operation.op === "command" ? operation.command : null,
           cwd: operation.op === "command" ? operation.cwd : null,
@@ -333,4 +367,60 @@ export const expireQueuedExec = (
           eq(schema.machineExecs.status, "queued"),
         ),
       );
+  });
+
+export const isExecFinished = (row: ExecRow) =>
+  row.status === "done" || row.status === "failed";
+
+/** Slack added to an operation's own timeout before a queued row expires. */
+export const EXEC_QUEUE_GRACE_MS = 15_000;
+
+/** What the wait loop needs from the LISTEN connection (`createExecWaiter`). */
+export interface ExecSubscriber {
+  subscribe(id: string): { next(ms: number): Promise<void>; close(): void };
+}
+
+/**
+ * Enqueues one operation and waits for the worker to finish it. Panel
+ * operations and token operations share this path.
+ */
+export const executeExec = (
+  waiter: ExecSubscriber,
+  input: {
+    owner: ExecOwner;
+    machineId: string;
+    operation: ExecOperation;
+    maxBytes: number;
+    timeoutMs: number;
+  },
+): Effect.Effect<
+  ExecRow,
+  ExecBusy | ExecFailed | ExecTimeout | DbFailure,
+  DatabaseTag
+> =>
+  Effect.gen(function* () {
+    const id = newExecId();
+    const subscription = waiter.subscribe(id);
+    return yield* Effect.gen(function* () {
+      yield* enqueueExec({ ...input, id });
+      const deadline = Date.now() + input.timeoutMs + EXEC_QUEUE_GRACE_MS;
+      const settle = (row: ExecRow) =>
+        row.status === "done"
+          ? Effect.succeed(row)
+          : Effect.fail(new ExecFailed({ row }));
+      for (;;) {
+        const read = yield* readExec(id);
+        if (read && isExecFinished(read)) return yield* settle(read);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          yield* expireQueuedExec(id);
+          const last = yield* readExec(id);
+          if (last && isExecFinished(last)) return yield* settle(last);
+          return yield* Effect.fail(new ExecTimeout());
+        }
+        yield* Effect.promise(() =>
+          subscription.next(Math.min(1000, remaining)),
+        );
+      }
+    }).pipe(Effect.ensuring(Effect.sync(() => subscription.close())));
   });

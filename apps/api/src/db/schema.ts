@@ -521,5 +521,74 @@ export const machineExecs = pgTable(
     index("machine_execs_token_active_idx")
       .on(t.tokenId)
       .where(sql`${t.status} IN ('queued','running')`),
+    index("machine_execs_panel_active_idx")
+      .on(t.userId)
+      .where(sql`${t.tokenId} IS NULL AND ${t.status} IN ('queued','running')`),
+  ],
+);
+
+// Migration 0021: managed services. Env values are never stored; env_set holds
+// only the names of keys that have a value on the box.
+export const services = pgTable(
+  "services",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    requestId: uuid("request_id")
+      .notNull()
+      .references(() => serverRequests.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    kind: text("kind").notNull(),
+    templateId: text("template_id"),
+    runtime: text("runtime").notNull(),
+    repoUrl: text("repo_url"),
+    repoRef: text("repo_ref"),
+    files: jsonb("files").$type<{ path: string; content: string }[]>(),
+    install: text("install"),
+    startCommand: text("start_command").notNull(),
+    envKeys: jsonb("env_keys")
+      .$type<
+        {
+          key: string;
+          secret: boolean;
+          required: boolean;
+          description: string;
+        }[]
+      >()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    envSet: text("env_set")
+      .array()
+      .notNull()
+      .default(sql`'{}'`),
+    status: text("status").notNull().default("draft"),
+    error: text("error"),
+    opExecId: uuid("op_exec_id"),
+    deployedAt: timestamp("deployed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("services_request_name_unique").on(t.requestId, t.name),
+    index("services_user_idx").on(t.userId),
+    check(
+      "services_name_check",
+      sql`${t.name} ~ '^[a-z][a-z0-9-]{0,30}[a-z0-9]$'`,
+    ),
+    check("services_kind_check", sql`${t.kind} IN ('template','git','paste')`),
+    check(
+      "services_runtime_check",
+      sql`${t.runtime} IN ('node','python','docker')`,
+    ),
+    check(
+      "services_status_check",
+      sql`${t.status} IN ('draft','deploying','running','stopped','failed')`,
+    ),
   ],
 );

@@ -90,6 +90,23 @@ import { lookupAddress } from "./domain/ipAssignments.js";
 
 import { createCookiePolicy, SESSION_MAX_AGE_S } from "./auth/cookies.js";
 import { createExecWaiter, registerAgentAccess } from "./agent-access.js";
+import type { BoxError } from "./domain/box.js";
+import type { DatabaseTag } from "./domain/Database.js";
+import {
+  createService,
+  deleteService,
+  listServices,
+  readServiceLogs,
+  runServiceAction,
+  setServiceEnv,
+} from "./domain/services.js";
+import { getGameConfig, putGameConfig } from "./domain/game-config.js";
+import {
+  CreateServiceBody,
+  GameConfigBody,
+  ServiceActionBody,
+  SetServiceEnvBody,
+} from "@homehost/shared";
 import { registerOAuth } from "./auth/oauth.js";
 
 const DEMO_PERSONAS: DemoPersona[] = [
@@ -341,6 +358,48 @@ function sendAdminError(reply: FastifyReply, e: UserNotFound | DomainError) {
   if (e._tag === "InvalidTransition" && e.message === "invalid cursor")
     return sendErr(reply, 400, "invalid cursor", "invalid");
   return sendDomainError(reply, e);
+}
+
+type ServiceHttpError = BoxError;
+
+function sendServiceError(reply: FastifyReply, e: ServiceHttpError) {
+  switch (e._tag) {
+    case "BoxNotFound":
+      return sendErr(reply, 404, "not found", "not_found");
+    case "NoGameConfig":
+      return sendErr(reply, 404, "this server has no editable settings", "no_config");
+    case "BoxConflict": {
+      const copy: Record<typeof e.code, string> = {
+        service_exists: "a service with that name already exists on this server",
+        service_limit: "this server already has 5 services",
+        runtime_mismatch: "this server was not set up for that runtime",
+        setup_not_done: "this server's setup has not finished",
+        machine_not_running: "the server is not running",
+        env_missing: "required variables are not set",
+        busy: "a deploy is still in progress",
+        not_deployed: "deploy the service first",
+      };
+      return sendErr(reply, 409, copy[e.code], e.code);
+    }
+    case "BoxInvalid":
+      return sendErr(reply, 400, e.message, e.code);
+    case "GuestFailed":
+      return sendErr(reply, 502, "the server could not complete that", "exec_failed");
+    case "ExecBusy":
+      return sendErr(reply, 429, "too many operations in flight, try again shortly", "ops_busy");
+    case "ExecFailed":
+      return e.row.error === "machine_not_running"
+        ? sendErr(reply, 409, "the server is not running", "machine_not_running")
+        : sendErr(reply, 502, "the server could not complete that", "exec_failed");
+    case "ExecTimeout":
+      return sendErr(reply, 504, "the server did not answer in time", "exec_timeout");
+    case "DbFailure":
+      throw e.cause;
+    default: {
+      const _exhaustive: never = e;
+      throw _exhaustive;
+    }
+  }
 }
 
 function toAdminUser(r: UserRow) {
@@ -736,6 +795,172 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
     version: env.buildSha ?? "dev",
   });
 
+  // Managed services and game settings: owner-only panel operations that run
+  // on the box through the shared machine_execs queue.
+  async function panel<A>(
+    reply: FastifyReply,
+    effect: Effect.Effect<A, ServiceHttpError, DatabaseTag>,
+    send: (value: A) => unknown,
+  ) {
+    const result = await runtime.runPromise(Effect.either(effect));
+    return Either.isRight(result)
+      ? send(result.right)
+      : sendServiceError(reply, result.left);
+  }
+  app.get<{ Params: { id: string } }>(
+    "/api/requests/:id/services",
+    async (req, reply) => {
+      const session = await resolveSession(req);
+      if (!session)
+        return sendErr(reply, 401, "session required", "unauthorized");
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      return panel(
+        reply,
+        listServices({ user: session.user, requestId: params.data.id }),
+        (services) => ({ services }),
+      );
+    },
+  );
+  app.post<{ Params: { id: string } }>(
+    "/api/requests/:id/services",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      if (!requireJsonBody(req, reply)) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      const parsed = CreateServiceBody.safeParse(req.body);
+      if (!parsed.success)
+        return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+      return panel(
+        reply,
+        createService({
+          user: session.user,
+          requestId: params.data.id,
+          body: parsed.data,
+        }),
+        (service) => reply.code(201).send(service),
+      );
+    },
+  );
+  app.put<{ Params: { id: string } }>(
+    "/api/services/:id/env",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      if (!requireJsonBody(req, reply)) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      const parsed = SetServiceEnvBody.safeParse(req.body);
+      if (!parsed.success)
+        return sendErr(reply, 400, "invalid variables", "invalid");
+      return panel(
+        reply,
+        setServiceEnv(execWaiter, {
+          user: session.user,
+          id: params.data.id,
+          body: parsed.data,
+        }),
+        (service) => service,
+      );
+    },
+  );
+  app.post<{ Params: { id: string } }>(
+    "/api/services/:id/actions",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      if (!requireJsonBody(req, reply)) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      const parsed = ServiceActionBody.safeParse(req.body);
+      if (!parsed.success)
+        return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+      return panel(
+        reply,
+        runServiceAction(execWaiter, {
+          user: session.user,
+          id: params.data.id,
+          action: parsed.data.action,
+        }),
+        (service) => service,
+      );
+    },
+  );
+  app.get<{ Params: { id: string } }>(
+    "/api/services/:id/logs",
+    async (req, reply) => {
+      const session = await resolveSession(req);
+      if (!session)
+        return sendErr(reply, 401, "session required", "unauthorized");
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      return panel(
+        reply,
+        readServiceLogs(execWaiter, {
+          user: session.user,
+          id: params.data.id,
+        }),
+        (logs) => logs,
+      );
+    },
+  );
+  app.delete<{ Params: { id: string } }>(
+    "/api/services/:id",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      return panel(
+        reply,
+        deleteService(execWaiter, { user: session.user, id: params.data.id }),
+        () => reply.code(204).send(),
+      );
+    },
+  );
+  app.get<{ Params: { id: string } }>(
+    "/api/requests/:id/config",
+    async (req, reply) => {
+      const session = await resolveSession(req);
+      if (!session)
+        return sendErr(reply, 401, "session required", "unauthorized");
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      return panel(
+        reply,
+        getGameConfig(execWaiter, {
+          user: session.user,
+          requestId: params.data.id,
+        }),
+        (config) => config,
+      );
+    },
+  );
+  app.put<{ Params: { id: string } }>(
+    "/api/requests/:id/config",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      if (!requireJsonBody(req, reply)) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      const parsed = GameConfigBody.safeParse(req.body);
+      if (!parsed.success)
+        return sendErr(reply, 400, "invalid settings", "invalid");
+      return panel(
+        reply,
+        putGameConfig(execWaiter, {
+          user: session.user,
+          requestId: params.data.id,
+          body: parsed.data,
+        }),
+        (config) => config,
+      );
+    },
+  );
+
   app.post("/api/invites", async (req, reply) => {
     const session = await resolveSession(req);
     if (!session)
@@ -879,7 +1104,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
           session.user,
           params.data.id,
           parsed.data.text,
-          agentChat,
+          { ...agentChat, waiter: execWaiter },
         ),
       );
     },

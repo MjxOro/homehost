@@ -43,12 +43,11 @@ import {
   MachineNotVisible,
   authenticateAccessToken,
   createAccessToken,
-  enqueueExec,
-  expireQueuedExec,
+  executeExec,
+  ExecFailed,
+  ExecTimeout,
   listAccessTokens,
   listVisibleMachines,
-  newExecId,
-  readExec,
   resolveMachine,
   revokeAccessToken,
   type AccessTokenRow,
@@ -86,6 +85,8 @@ type AgentError =
   | MachineNotVisible
   | AmbiguousMachine
   | ExecBusy
+  | ExecFailed
+  | ExecTimeout
   | RequestNotFound
   | InvalidTransition
   | DbFailure;
@@ -119,6 +120,14 @@ function agentFailure(e: AgentError): AgentFailure {
         status: 429,
         code: "exec_busy",
         error: "this token already has 4 operations in flight",
+      };
+    case "ExecFailed":
+      return execFailure(e.row);
+    case "ExecTimeout":
+      return {
+        status: 504,
+        code: "exec_timeout",
+        error: "no worker finished the operation in time",
       };
     case "InvalidTransition":
       return { status: 409, code: "conflict", error: e.message };
@@ -177,9 +186,6 @@ function toAgentMachine(row: MachineRow): AgentMachine {
     capabilities,
   };
 }
-
-const isFinished = (row: ExecRow) =>
-  row.status === "done" || row.status === "failed";
 
 function execFailure(row: ExecRow): AgentFailure {
   switch (row.error) {
@@ -359,48 +365,15 @@ export function registerAgentAccess(
   ): Promise<Outcome<ExecRow>> {
     if (machine.status !== "running")
       return failure(409, "machine_not_running", "machine is not running");
-    const id = newExecId();
-    const subscription = waiter.subscribe(id);
-    try {
-      const queued = await run(
-        enqueueExec({
-          id,
-          token: ctx.token,
-          machine,
-          operation,
-          maxBytes,
-          timeoutMs,
-        }),
-      );
-      if (!queued.ok) return queued;
-      const deadline = Date.now() + timeoutMs + 15_000;
-      for (;;) {
-        const read = await run(readExec(id));
-        if (!read.ok) return read;
-        if (read.value && isFinished(read.value)) {
-          return read.value.status === "done"
-            ? { ok: true, value: read.value }
-            : { ok: false, failure: execFailure(read.value) };
-        }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          await run(expireQueuedExec(id));
-          const last = await run(readExec(id));
-          if (last.ok && last.value && isFinished(last.value))
-            return last.value.status === "done"
-              ? { ok: true, value: last.value }
-              : { ok: false, failure: execFailure(last.value) };
-          return failure(
-            504,
-            "exec_timeout",
-            "no worker finished the operation in time",
-          );
-        }
-        await subscription.next(Math.min(1000, remaining));
-      }
-    } finally {
-      subscription.close();
-    }
+    return run(
+      executeExec(waiter, {
+        owner: { userId: ctx.token.userId, tokenId: ctx.token.id },
+        machineId: machine.id,
+        operation,
+        maxBytes,
+        timeoutMs,
+      }),
+    );
   }
 
   const ops = {
