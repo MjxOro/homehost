@@ -15,6 +15,13 @@ import type {
   SessionResponse,
   SuggestBody,
   Suggestion,
+  CreateServiceInput,
+  GameConfigInput,
+  GameConfigResponse,
+  ManagedService,
+  ServiceAction,
+  ServiceListResponse,
+  ServiceLogs,
 } from "@homehost/shared";
 
 /**
@@ -67,6 +74,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(response.status, code, message);
   }
+  if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }
 
@@ -181,5 +189,60 @@ export const api = {
       method: "POST",
       headers: jsonHeaders,
       body: JSON.stringify({ decision, reason }),
+    }),
+
+  listServices: (requestId: string): Promise<ServiceListResponse> =>
+    request(`/api/requests/${encodeURIComponent(requestId)}/services`),
+
+  createService: (
+    requestId: string,
+    body: CreateServiceInput,
+  ): Promise<ManagedService> =>
+    request(`/api/requests/${encodeURIComponent(requestId)}/services`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify(body),
+    }),
+
+  setServiceEnv: (
+    serviceId: string,
+    values: Record<string, string>,
+  ): Promise<ManagedService> =>
+    request(`/api/services/${encodeURIComponent(serviceId)}/env`, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ values }),
+    }),
+
+  serviceAction: (
+    serviceId: string,
+    action: ServiceAction,
+  ): Promise<ManagedService> =>
+    request(`/api/services/${encodeURIComponent(serviceId)}/actions`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ action }),
+    }),
+
+  getServiceLogs: (serviceId: string): Promise<ServiceLogs> =>
+    request(`/api/services/${encodeURIComponent(serviceId)}/logs`),
+
+  deleteService: async (serviceId: string): Promise<void> => {
+    await request<unknown>(`/api/services/${encodeURIComponent(serviceId)}`, {
+      method: "DELETE",
+    });
+  },
+
+  getGameConfig: (requestId: string): Promise<GameConfigResponse> =>
+    request(`/api/requests/${encodeURIComponent(requestId)}/config`),
+
+  setGameConfig: (
+    requestId: string,
+    body: GameConfigInput,
+  ): Promise<GameConfigResponse> =>
+    request(`/api/requests/${encodeURIComponent(requestId)}/config`, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify(body),
     }),
 };

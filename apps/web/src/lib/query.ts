@@ -7,6 +7,11 @@ import {
 import type {
   AgentConversation,
   CreateAccessTokenInput,
+  CreateServiceInput,
+  GameConfigInput,
+  ManagedService,
+  ServiceAction,
+  ServiceListResponse,
   DashboardResponse,
   PortalUser,
   ServerRequest,
@@ -24,6 +29,9 @@ export const queryKeys = {
   instances: ["instances"] as const,
   deployedVersion: ["deployed-version"] as const,
   accessTokens: ["access-tokens"] as const,
+  services: ["services"] as const,
+  serviceLogs: ["service-logs"] as const,
+  gameConfig: ["game-config"] as const,
 };
 
 /** Transport-level failure (fetch threw). HTTP 4xx/5xx are NOT network errors. */
@@ -61,6 +69,9 @@ async function clearTenantData(queryClient: QueryClient) {
   queryClient.removeQueries({ queryKey: queryKeys.conversations });
   queryClient.removeQueries({ queryKey: queryKeys.conversation });
   queryClient.removeQueries({ queryKey: queryKeys.accessTokens });
+  queryClient.removeQueries({ queryKey: queryKeys.services });
+  queryClient.removeQueries({ queryKey: queryKeys.serviceLogs });
+  queryClient.removeQueries({ queryKey: queryKeys.gameConfig });
 }
 
 export function useSession() {
@@ -379,6 +390,103 @@ export function useAgentTurn(userId: string | undefined, id: string) {
     onSettled: () => {
       void client.invalidateQueries({ queryKey: queryKeys.conversation });
       void client.invalidateQueries({ queryKey: queryKeys.conversations });
+    },
+  });
+}
+
+/** Services on one box; polls every 3 s while any is deploying. */
+export function useServices(requestId: string, enabled = true) {
+  return useQuery({
+    queryKey: [...queryKeys.services, requestId],
+    queryFn: () => api.listServices(requestId),
+    enabled: enabled && requestId.length > 0,
+    refetchInterval: (query) =>
+      query.state.data?.services.some((s) => s.status === "deploying")
+        ? 3_000
+        : false,
+  });
+}
+
+/** Replaces one service in the cached list with the API's fresh copy. */
+function useUpsertService(requestId: string) {
+  const queryClient = useQueryClient();
+  return (service: ManagedService) => {
+    queryClient.setQueryData<ServiceListResponse>(
+      [...queryKeys.services, requestId],
+      (old) => {
+        const rest = (old?.services ?? []).filter((s) => s.id !== service.id);
+        return { services: [...rest, service] };
+      },
+    );
+  };
+}
+
+export function useCreateService(requestId: string) {
+  const upsert = useUpsertService(requestId);
+  return useMutation({
+    mutationFn: (body: CreateServiceInput) => api.createService(requestId, body),
+    onSuccess: upsert,
+  });
+}
+
+/** Values travel in the mutation variables only; never cached. */
+export function useSetServiceEnv(requestId: string) {
+  const upsert = useUpsertService(requestId);
+  return useMutation({
+    mutationFn: (input: { serviceId: string; values: Record<string, string> }) =>
+      api.setServiceEnv(input.serviceId, input.values),
+    onSuccess: upsert,
+  });
+}
+
+export function useServiceAction(requestId: string) {
+  const upsert = useUpsertService(requestId);
+  return useMutation({
+    mutationFn: (input: { serviceId: string; action: ServiceAction }) =>
+      api.serviceAction(input.serviceId, input.action),
+    onSuccess: upsert,
+  });
+}
+
+export function useDeleteService(requestId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (serviceId: string) => api.deleteService(serviceId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: [...queryKeys.services, requestId],
+      });
+    },
+  });
+}
+
+/** Fetched on demand (the viewer opens it), never polled. */
+export function useServiceLogs(serviceId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: [...queryKeys.serviceLogs, serviceId],
+    queryFn: () => api.getServiceLogs(serviceId),
+    enabled,
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
+}
+
+export function useGameConfig(requestId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: [...queryKeys.gameConfig, requestId],
+    queryFn: () => api.getGameConfig(requestId),
+    enabled: enabled && requestId.length > 0,
+    retry: false,
+  });
+}
+
+export function useSetGameConfig(requestId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: GameConfigInput) => api.setGameConfig(requestId, body),
+    onSuccess: (config) => {
+      queryClient.setQueryData([...queryKeys.gameConfig, requestId], config);
     },
   });
 }

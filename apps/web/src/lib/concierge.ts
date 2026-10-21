@@ -1,11 +1,14 @@
 import {
   RECIPES,
   SECRET_GUARD_COPY,
+  SERVICES_PER_SERVER_MAX,
   USE_CASES,
   type NotOfferedReason,
   type OfferedUseCaseId,
   type RecipeId,
   type ServerRequest,
+  type ServiceErrorCode,
+  type ServiceStatus,
   type SetupErrorCode,
   type WarningCode,
 } from "@homehost/shared";
@@ -178,4 +181,61 @@ export function setupChip(
     default:
       return null;
   }
+}
+
+const SERVICE_STATUS_LABEL: Record<ServiceStatus, string> = {
+  draft: "Not deployed",
+  deploying: "Deploying…",
+  running: "Running",
+  stopped: "Stopped",
+  failed: "Failed",
+};
+
+export function serviceStatusLabel(status: string): string {
+  return lookup(SERVICE_STATUS_LABEL, status) ?? "Unknown";
+}
+
+const SERVICE_ERROR_COPY: Record<ServiceErrorCode, string> = {
+  runtime_missing:
+    "The software this needs (Node, Python or Docker) isn't installed on the server. Finish the server's setup, then deploy again.",
+  clone_failed:
+    "Couldn't download the code from the repository. Check the address and branch, and that the repository is public.",
+  install_failed:
+    "Installing the dependencies failed. Open the logs to see what went wrong, fix it, and deploy again.",
+  start_failed:
+    "The service didn't start, or stopped straight away. Open the logs to see why, check its settings, and deploy again.",
+  timeout:
+    "Deploying took too long and was stopped. Try again; if it keeps happening, check the logs.",
+  machine_not_running:
+    "The server wasn't running. Start the server, then deploy again.",
+  unknown: "Something went wrong deploying. Open the logs, then try again.",
+};
+
+export function serviceErrorCopy(code: string | null): string {
+  if (code === null) return SERVICE_ERROR_COPY.unknown;
+  return lookup(SERVICE_ERROR_COPY, code) ?? SERVICE_ERROR_COPY.unknown;
+}
+
+const SERVICE_REQUEST_ERROR_COPY: Record<string, string> = {
+  service_exists: "This server already has a service with that name.",
+  service_limit: `A server can run ${SERVICES_PER_SERVER_MAX} services. Delete one first.`,
+  runtime_mismatch: "This server doesn't have the software that service needs.",
+  setup_not_done: "Wait for the server's setup to finish first.",
+  proposal_mismatch:
+    "That suggestion doesn't match what the assistant proposed. Ask it again.",
+  env_missing: "Fill in the required settings before deploying.",
+  busy: "It's busy deploying. Wait for it to finish.",
+  machine_not_running: "Start the server first, then try again.",
+  ops_busy: "The server is handling other requests. Try again in a moment.",
+  no_config: "This server has no settings to change here.",
+  network: "The API didn't respond. Check your connection and try again.",
+};
+
+/** Copy for a failed service or settings request; `invalid` carries the API's own message. */
+export function serviceRequestErrorCopy(error: unknown): string {
+  if (!isApiError(error)) return "Something went wrong. Try again.";
+  return (
+    lookup(SERVICE_REQUEST_ERROR_COPY, error.code) ??
+    (error.code === "invalid" ? error.message : "Something went wrong. Try again.")
+  );
 }

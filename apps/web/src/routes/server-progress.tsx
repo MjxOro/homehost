@@ -24,6 +24,8 @@ import {
   ReadyCard,
   ServerTimeline,
 } from "../components/ServerProgress";
+import { GameSettings } from "../components/GameSettings";
+import { ServicesPanel } from "../components/ServicesPanel";
 import {
   EmptyState,
   ErrorState,
@@ -146,6 +148,9 @@ function ProgressView({
       ) : null}
 
       <ServerTimeline request={request} activity={activity} />
+
+      {serverUp ? <ServicesPanel request={request} /> : null}
+      {serverUp ? <GameSettings request={request} /> : null}
     </div>
   );
 }

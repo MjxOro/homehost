@@ -29,6 +29,10 @@ import {
   usePlans,
   useSession,
 } from "../lib/query";
+import {
+  ConfigProposalCard,
+  ServiceProposalCard,
+} from "../components/ProposalCards";
 import { EulaCheckbox } from "../components/SetupHelper";
 import {
   isReady,
@@ -287,6 +291,32 @@ function ChatView({
             ) : null}
           </>
         ),
+      });
+      continue;
+    }
+    const serviceProposal = message.toolResult?.serviceProposal;
+    if (serviceProposal && message.toolResult?.ok) {
+      rows.push({
+        key: message.id,
+        side: "agent",
+        node: (
+          <ServiceProposalCard
+            message={message}
+            proposal={serviceProposal}
+            request={dashboard.data?.requests.find(
+              (r) => r.id === serviceProposal.requestId,
+            )}
+          />
+        ),
+      });
+      continue;
+    }
+    const configProposal = message.toolResult?.configProposal;
+    if (configProposal && message.toolResult?.ok) {
+      rows.push({
+        key: message.id,
+        side: "agent",
+        node: <ConfigProposalCard message={message} proposal={configProposal} />,
       });
       continue;
     }
