@@ -40,7 +40,7 @@ questions or catalogs change):
 
 Warning codes (the UI owns the copy): `needs_review` (abuse score in the grey
 zone, or scraping), `upgraded_for_recipe` (the final plan was enlarged to a VM
-because the final recipe needs one), `console_not_supported` (console players
+because the final recipe needs one, or one with more memory: `RECIPES[id].minMemoryMb`), `console_not_supported` (console players
 cannot join a self-hosted game server).
 
 Errors use the usual `{ error, code }` shape:
@@ -94,7 +94,9 @@ Errors use the usual `{ error, code }` shape:
      (`eligiblePlans`); `desktop-omarchy` is unavailable, and GPU plans
      (`container-gpu`) are never offered: the one shared card is picked by
      hand on the request form, not by sizing. A remote desktop
-     needs a desktop plan; a headless workload (`wants_gui < GUI_MIN`, 0.5)
+     needs a desktop plan; a recipe only fits plans with at least its
+     `minMemoryMb` (Valheim: 4096; Minecraft: 2048) and a VM when `requiresVm`;
+     a headless workload (`wants_gui < GUI_MIN`, 0.5)
      never gets one. When no eligible plan fits the workload and recipe but a
      tier-locked one would, the outcome is `not_offered` `tier_locked`;
      otherwise it is `no_fitting_plan`.
@@ -107,7 +109,7 @@ Errors use the usual `{ error, code }` shape:
      smallest fitting eligible plan with at least its CPU, memory and disk.
      Never shrink; if none exists, return `not_offered` `no_fitting_plan`.
      `upgraded_for_recipe` is added only when the original plan could not run
-     the recipe. Docker now runs on containers, so it needs no VM upgrade.
+     the recipe (VM requirement or too little memory). Docker now runs on containers, so it needs no VM upgrade.
    - console warning: game recipes (`RECIPES[id].game`) get
      `console_not_supported` when `console_player >= CONSOLE_MIN` (0.5).
 
@@ -123,12 +125,12 @@ bundle zod into the browser.
 
 ## Defaults
 
-| Use case                                                                        | Software                                                                  | Plan when Jev is unsure                                                             |
-| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `learn_linux`                                                                   | None (plain Ubuntu to SSH into), even if containers come up               | Always the smallest eligible fitting plan; currently Container Small in either tier |
-| `always_on` (apps, APIs, bots and jobs), `website` (sites and blogs), `dev_box` | None, or Docker when `wants_containers >= CONTAINERS_MIN`                 | Smallest eligible fitting plan; currently Container Small in either tier            |
-| `game_server`                                                                   | Most probable game, or Minecraft Java without positive game probabilities | Smallest eligible fitting plan; currently Container Small for all catalog games     |
-| `remote_desktop`                                                                | None (the desktop is built into its plan)                                 | Desktop Ubuntu for technical accounts; `tier_locked` for nontechnical accounts      |
+| Use case                                                                        | Software                                                                  | Plan when Jev is unsure                                                                                                                |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `learn_linux`                                                                   | None (plain Ubuntu to SSH into), even if containers come up               | Always the smallest eligible fitting plan; currently Container Small in either tier                                                    |
+| `always_on` (apps, APIs, bots and jobs), `website` (sites and blogs), `dev_box` | None, or Docker when `wants_containers >= CONTAINERS_MIN`                 | Smallest eligible fitting plan; currently Container Small in either tier                                                               |
+| `game_server`                                                                   | Most probable game, or Minecraft Java without positive game probabilities | Smallest eligible fitting plan; Container Small for Minecraft; Valheim (4 GB) needs VM Medium, `tier_locked` for nontechnical accounts |
+| `remote_desktop`                                                                | None (the desktop is built into its plan)                                 | Desktop Ubuntu for technical accounts; `tier_locked` for nontechnical accounts                                                         |
 
 A confident fitting VM choice is kept, except for Linux learners. Node.js, Python and code-server remain
 in the recipe catalog for manual selection; the helper does not suggest them.

@@ -285,7 +285,11 @@ export function ReadyCard({
     if (active === document.body || active?.tagName === "H1")
       headingRef.current?.focus();
   }, [focusOnMount]);
-  const minecraft = request.recipeId === "minecraft_java";
+  const connection =
+    request.recipeId !== null && Object.hasOwn(RECIPES, request.recipeId)
+      ? RECIPES[request.recipeId as RecipeId].connection
+      : null;
+  const minecraft = connection === "address";
   const ssh = `ssh root@${request.subdomain}`;
 
   return (
@@ -336,6 +340,12 @@ export function ReadyCard({
             ? "It lets you in with the SSH key you added."
             : "Your one-time root password is on your servers list, under “Show one-time password”."}
         </p>
+        {connection === "join_code" ? (
+          <p className={COPY}>
+            Players join with the join code shown in Game settings on this
+            server's page (Valheim crossplay). There's no address to type.
+          </p>
+        ) : null}
         {minecraft ? (
           <p className={COPY}>
             Server console: once logged in, run{" "}

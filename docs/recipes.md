@@ -10,29 +10,38 @@ idempotent step scripts. The box stays usable over SSH the whole time;
 
 `POST /api/requests` accepts `recipeId` (any id in `RECIPE_IDS`) and
 `eulaAccepted`. It answers `400 invalid` when the recipe is not installable
-yet ("coming soon": `code_server`, `minecraft_bedrock`, `valheim`), or when it has a license
-and `eulaAccepted` is not `true` (`minecraft_java`). `none` or no `recipeId`
-is plain Ubuntu.
+yet ("coming soon": `code_server`, `minecraft_bedrock`), when the plan is
+smaller than the recipe's `minMemoryMb` (Valheim: 4 GB; the Minecraft
+recipes: 2 GB), or when it has a license and `eulaAccepted` is not `true`
+(`minecraft_java`, `minecraft_paper`, `minecraft_fabric`). `none` or no
+`recipeId` is plain Ubuntu.
 
-Stored on `server_requests` (migration 0015): `recipe_id` (null for plain
+Stored on `server_requests` (migrations 0015 and 0022): `recipe_id` (null for plain
 Ubuntu), `setup_status` (`none` exactly when there is no recipe, otherwise
 `pending → running → done | failed`), `setup_step`, `setup_error` and
 `eula_accepted_at`. The EULA acceptance is recorded as `eula_accepted_at`
 at request time, and only for recipes that have a license. The worker
 refuses to write Minecraft's `eula=true` without it.
 
-`ServerRequest.gameAddress` is the box hostname once a game recipe finished
-setup (`setupStatus: "done"`), otherwise null. Minecraft Java players type
-just the hostname: the default port 25565 needs no suffix. Players need IPv6.
+Each game recipe has a `connection` kind. `ServerRequest.gameAddress` is the
+box hostname once a recipe with `connection: "address"` (all Minecraft Java
+flavours) finished setup (`setupStatus: "done"`), otherwise null. Minecraft
+Java players type just the hostname: the default port 25565 needs no suffix.
+Players need IPv6. Valheim is `connection: "join_code"`: players enter the
+crossplay join code through the relay, so it has no `gameAddress` and its
+`setup_done` activity detail is the recipe id.
 
 ## What each recipe installs
 
-| Recipe           | Steps                                                                                                         | Result                                                                              |
-| ---------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `node`           | `update_packages`, `install_node`                                                                             | Ubuntu's `nodejs` and `npm`                                                         |
-| `python`         | `update_packages`, `install_python`                                                                           | `python3`, `python3-venv`, `python3-pip`                                            |
-| `docker`         | `update_packages`, `install_docker`                                                                           | `docker.io` and `docker-compose-v2`, `docker` enabled and started                   |
-| `minecraft_java` | `update_packages`, `install_java`, `download_minecraft`, `configure_minecraft`, `start_service`, `wait_ready` | Latest official Minecraft Java server as `minecraft.service`, in a `screen` session |
+| Recipe             | Steps                                                                                                         | Result                                                                                    |
+| ------------------ | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `node`             | `update_packages`, `install_node`                                                                             | Ubuntu's `nodejs` and `npm`                                                               |
+| `python`           | `update_packages`, `install_python`                                                                           | `python3`, `python3-venv`, `python3-pip`                                                  |
+| `docker`           | `update_packages`, `install_docker`                                                                           | `docker.io` and `docker-compose-v2`, `docker` enabled and started                         |
+| `minecraft_java`   | `update_packages`, `install_java`, `download_minecraft`, `configure_minecraft`, `start_service`, `wait_ready` | Latest official Minecraft Java server as `minecraft.service`, in a `screen` session       |
+| `minecraft_paper`  | `update_packages`, `install_paper`, `configure_minecraft`, `start_service`, `wait_ready`                      | Newest Minecraft release with a stable Paper build, same `minecraft.service` layout       |
+| `minecraft_fabric` | `update_packages`, `install_fabric`, `configure_minecraft`, `start_service`, `wait_ready`                     | Newest stable Minecraft release Fabric supports, same `minecraft.service` layout          |
+| `valheim`          | `update_packages`, `install_valheim`, `configure_valheim`, `start_valheim`, `wait_valheim`                    | Valheim dedicated server via anonymous SteamCMD as `valheim.service`, crossplay join code |
 
 Every recipe also adds a fixed line to `/etc/motd` saying what was installed.
 
@@ -91,6 +100,57 @@ Ctrl-A then D; the server keeps running. It runs
 open your terminal" because the terminal belongs to root. Logs:
 `journalctl -u minecraft` and `/opt/minecraft/logs/latest.log`.
 
+### Minecraft Paper and Fabric
+
+`install_paper` / `install_fabric` replace `install_java` and
+`download_minecraft` (one step: the Java a release needs depends on which
+release the loader supports). Both pick the newest Minecraft release that is
+also a `release` in Mojang's manifest, install the Java that release names
+(`openjdk-<major>-jre-headless`, linked at
+`/usr/local/lib/homehost/minecraft-java` like vanilla) and drop the runnable
+jar at `/opt/minecraft/server.jar`, so `configure_minecraft`,
+`start_service`, `wait_ready`, `minecraft.service`, `minecraft-console` and
+`/opt/minecraft/server.properties` are identical to Minecraft Java.
+
+- Paper: PaperMC's current download API, `fill.papermc.io/v3` (the old
+  `api.papermc.io/v2` is sunset). Walks the newest 8 release versions for one
+  whose latest build is on the `STABLE` channel, downloads from
+  `fill-data.papermc.io` and verifies the API's SHA-256 (a matching existing
+  jar is kept).
+- Fabric: `meta.fabricmc.net/v2`: newest stable game version, its newest
+  stable loader (newest loader when none is stable), newest stable installer,
+  fetched as the server launcher jar. The meta API publishes no checksum, so
+  only the `PK` jar header is checked; the launcher downloads the vanilla
+  server on first start.
+
+Both write `.homehost-version` and never touch `eula.txt` beyond
+`eula=true`, `server.properties` or the world. Re-running swaps only
+`server.jar`. Memory: heap is plan memory minus 512 MB, like Minecraft Java.
+
+### Valheim
+
+- `install_valheim`: enables `i386`, installs the SteamCMD 32-bit runtime
+  and `libatomic1`, `libpulse0` and `libpulse-mainloop-glib0` (crossplay), creates system user `valheim` (home
+  `/opt/valheim`), fetches Valve's `steamcmd_linux.tar.gz` into
+  `/opt/steamcmd` and runs `+login anonymous +app_update 896660 validate`
+  (3 tries) into `/opt/valheim/server`. No Steam account is ever used.
+- `configure_valheim`: only when absent, writes `/opt/valheim/server.env`
+  (0600, owner `valheim`) with `SERVER_NAME="Homehost Valheim"`,
+  `WORLD_NAME="Homehost"`, a random 16-character `SERVER_PASSWORD` generated in
+  the guest (never containing the names) and `SERVER_PUBLIC="false"`. These are
+  exactly the keys of `GAME_CONFIGS.valheim`. Saves live in
+  `/opt/valheim/saves`.
+- `start_valheim`: `valheim.service` (`EnvironmentFile=/opt/valheim/server.env`)
+  runs `/usr/local/lib/homehost/valheim-start`, which execs the server with
+  `-crossplay -port 2456 -savedir /opt/valheim/saves`; stop is SIGINT (save and
+  exit).
+- `wait_valheim`: ready when `join code <digits>` appears in
+  `journalctl -u valheim` (up to 8 minutes). The host TCP check does not apply:
+  Valheim is UDP behind the PlayFab relay.
+
+Needs a 4 GB plan (`minMemoryMb: 4096`). Players use the join code from the
+journal (or the settings panel), plus the password from `server.env`.
+
 ## Failure and retry
 
 Each step has a time limit. Apt-lock and network failures are retried
@@ -119,5 +179,5 @@ interrupted job and the steps re-run; after `WORKER_SETUP_ATTEMPTS` leases
 delays other queued jobs.
 
 Activity events (actor "Homehost worker"): `setup_started` (detail: the
-recipe id), `setup_done` (detail: the game address, or the recipe id), and
+recipe id), `setup_done` (detail: the game address for `address` games, otherwise the recipe id), and
 `setup_failed` (detail: the error code).

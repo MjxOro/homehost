@@ -32,6 +32,38 @@ describe("recipe request validation", () => {
     expect(recipeRequestProblem(vm, "docker", undefined)).toBeNull();
   });
 
+  test("Paper, Fabric and Valheim are installable", () => {
+    for (const id of [
+      "minecraft_paper",
+      "minecraft_fabric",
+      "valheim",
+    ] as const)
+      expect(RECIPES[id].installable).toBe(true);
+    expect(recipeRequestProblem(container, "minecraft_paper", true)).toBeNull();
+    expect(
+      recipeRequestProblem(container, "minecraft_fabric", true),
+    ).toBeNull();
+    expect(recipeRequestProblem(vm, "valheim", undefined)).toBeNull();
+  });
+
+  test("a plan below the recipe's minimum memory is refused", () => {
+    expect(container.memoryMb).toBeLessThan(RECIPES.valheim.minMemoryMb);
+    expect(recipeRequestProblem(container, "valheim", undefined)).toBe(
+      "Valheim needs a plan with at least 4 GB of memory",
+    );
+    for (const id of RECIPE_IDS) {
+      const { installable, minMemoryMb, label } = RECIPES[id];
+      if (!installable || minMemoryMb === 0) continue;
+      const small = { ...vm, memoryMb: minMemoryMb - 1 };
+      expect(recipeRequestProblem(small, id, true)).toBe(
+        `${label} needs a plan with at least ${minMemoryMb / 1024} GB of memory`,
+      );
+      expect(
+        recipeRequestProblem({ ...vm, memoryMb: minMemoryMb }, id, true),
+      ).toBeNull();
+    }
+  });
+
   test("a recipe with a EULA needs explicit acceptance", () => {
     expect(
       recipeRequestProblem(container, "minecraft_java", undefined),
@@ -60,6 +92,15 @@ describe("game address", () => {
     }
     expect(
       gameAddressOf({ recipeId: "node", setupStatus: "done", subdomain }),
+    ).toBeNull();
+    for (const recipeId of ["minecraft_paper", "minecraft_fabric"])
+      expect(gameAddressOf({ recipeId, setupStatus: "done", subdomain })).toBe(
+        subdomain,
+      );
+    // Valheim players enter a join code, never the hostname.
+    expect(RECIPES.valheim.connection).toBe("join_code");
+    expect(
+      gameAddressOf({ recipeId: "valheim", setupStatus: "done", subdomain }),
     ).toBeNull();
     expect(
       gameAddressOf({ recipeId: null, setupStatus: "none", subdomain }),
@@ -97,6 +138,14 @@ describe("setup planning", () => {
     const node = planSetup("node", container.memoryMb)!;
     expect(node.steps.map((s) => s.id)).toEqual([...RECIPES.node.steps]);
     expect(node.heapMb).toBeNull();
+  });
+
+  test("Paper and Fabric get a heap, Valheim does not", () => {
+    for (const id of ["minecraft_paper", "minecraft_fabric"] as const)
+      expect(planSetup(id, 4096)!.heapMb).toBe(minecraftHeapMb(4096));
+    const valheim = planSetup("valheim", 4096)!;
+    expect(valheim.heapMb).toBeNull();
+    expect(valheim.steps.at(-1)?.id).toBe("wait_valheim");
   });
 
   test("every installable recipe with steps has a plan with positive timeouts", () => {

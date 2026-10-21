@@ -77,6 +77,8 @@ const RECIPE_SLUG: Record<Exclude<RecipeId, "none">, string> = {
   docker: "docker-box",
   code_server: "code-box",
   minecraft_java: "minecraft",
+  minecraft_paper: "minecraft",
+  minecraft_fabric: "minecraft",
   minecraft_bedrock: "minecraft",
   valheim: "valheim",
 };

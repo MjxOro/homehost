@@ -78,35 +78,53 @@
   "recipes": {
     "none": {
       "eula": null,
-      "game": false
+      "game": false,
+      "connection": null
     },
     "node": {
       "eula": null,
-      "game": false
+      "game": false,
+      "connection": null
     },
     "python": {
       "eula": null,
-      "game": false
+      "game": false,
+      "connection": null
     },
     "docker": {
       "eula": null,
-      "game": false
+      "game": false,
+      "connection": null
     },
     "code_server": {
       "eula": null,
-      "game": false
+      "game": false,
+      "connection": null
     },
     "minecraft_java": {
       "eula": "minecraft",
-      "game": true
+      "game": true,
+      "connection": "address"
+    },
+    "minecraft_paper": {
+      "eula": "minecraft",
+      "game": true,
+      "connection": "address"
+    },
+    "minecraft_fabric": {
+      "eula": "minecraft",
+      "game": true,
+      "connection": "address"
     },
     "minecraft_bedrock": {
       "eula": null,
-      "game": true
+      "game": true,
+      "connection": "address"
     },
     "valheim": {
       "eula": null,
-      "game": true
+      "game": true,
+      "connection": "join_code"
     }
   },
   "setupPlans": {
@@ -542,6 +560,310 @@
         "heapMb": 3584
       }
     },
+    "minecraft_paper": {
+      "container-small": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_paper",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 1536
+      },
+      "container-gpu": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_paper",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 3584
+      },
+      "vm-medium": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_paper",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 3584
+      },
+      "vm-large": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_paper",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 7680
+      },
+      "desktop-ubuntu": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_paper",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 1536
+      },
+      "desktop-omarchy": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_paper",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 3584
+      }
+    },
+    "minecraft_fabric": {
+      "container-small": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_fabric",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 1536
+      },
+      "container-gpu": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_fabric",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 3584
+      },
+      "vm-medium": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_fabric",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 3584
+      },
+      "vm-large": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_fabric",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 7680
+      },
+      "desktop-ubuntu": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_fabric",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 1536
+      },
+      "desktop-omarchy": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_fabric",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "configure_minecraft",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_service",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_ready",
+            "timeoutMs": 420000
+          }
+        ],
+        "heapMb": 3584
+      }
+    },
     "minecraft_bedrock": {
       "container-small": null,
       "container-gpu": null,
@@ -551,12 +873,156 @@
       "desktop-omarchy": null
     },
     "valheim": {
-      "container-small": null,
-      "container-gpu": null,
-      "vm-medium": null,
-      "vm-large": null,
-      "desktop-ubuntu": null,
-      "desktop-omarchy": null
+      "container-small": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_valheim",
+            "timeoutMs": 1800000
+          },
+          {
+            "id": "configure_valheim",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_valheim",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_valheim",
+            "timeoutMs": 600000
+          }
+        ],
+        "heapMb": null
+      },
+      "container-gpu": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_valheim",
+            "timeoutMs": 1800000
+          },
+          {
+            "id": "configure_valheim",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_valheim",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_valheim",
+            "timeoutMs": 600000
+          }
+        ],
+        "heapMb": null
+      },
+      "vm-medium": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_valheim",
+            "timeoutMs": 1800000
+          },
+          {
+            "id": "configure_valheim",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_valheim",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_valheim",
+            "timeoutMs": 600000
+          }
+        ],
+        "heapMb": null
+      },
+      "vm-large": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_valheim",
+            "timeoutMs": 1800000
+          },
+          {
+            "id": "configure_valheim",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_valheim",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_valheim",
+            "timeoutMs": 600000
+          }
+        ],
+        "heapMb": null
+      },
+      "desktop-ubuntu": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_valheim",
+            "timeoutMs": 1800000
+          },
+          {
+            "id": "configure_valheim",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_valheim",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_valheim",
+            "timeoutMs": 600000
+          }
+        ],
+        "heapMb": null
+      },
+      "desktop-omarchy": {
+        "steps": [
+          {
+            "id": "update_packages",
+            "timeoutMs": 1200000
+          },
+          {
+            "id": "install_valheim",
+            "timeoutMs": 1800000
+          },
+          {
+            "id": "configure_valheim",
+            "timeoutMs": 120000
+          },
+          {
+            "id": "start_valheim",
+            "timeoutMs": 180000
+          },
+          {
+            "id": "wait_valheim",
+            "timeoutMs": 600000
+          }
+        ],
+        "heapMb": null
+      }
     }
   },
   "setupStepAttempts": 3,
@@ -572,7 +1038,13 @@
     "update_packages": "apt_failed",
     "install_java": "apt_failed",
     "download_minecraft": "download_failed",
+    "install_paper": "download_failed",
+    "install_fabric": "download_failed",
     "configure_minecraft": "unknown",
+    "install_valheim": "download_failed",
+    "configure_valheim": "unknown",
+    "start_valheim": "service_failed",
+    "wait_valheim": "not_ready",
     "install_node": "apt_failed",
     "install_python": "apt_failed",
     "install_docker": "apt_failed",

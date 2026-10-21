@@ -66,6 +66,9 @@ export function recipePlanError(
   if (recipeId === undefined || !plan) return null;
   if (recipeOf(recipeId)?.requiresVm && plan.kind !== "vm")
     return `${RECIPES[recipeId].label} needs a VM plan. Pick a VM, or use plain Ubuntu.`;
+  const recipe = recipeOf(recipeId);
+  if (recipe && plan.memoryMb < recipe.minMemoryMb)
+    return `${recipe.label} needs a plan with at least ${recipe.minMemoryMb / 1024} GB of memory. Pick a bigger plan, or use plain Ubuntu.`;
   return null;
 }
 

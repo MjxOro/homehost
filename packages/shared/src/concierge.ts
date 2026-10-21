@@ -136,7 +136,11 @@ export function eligiblePlans(tier: TrustTier): Plan[] {
 }
 
 export function planFitsRecipe(plan: Plan, recipeId: RecipeId): boolean {
-  return !RECIPES[recipeId].requiresVm || plan.kind === "vm";
+  const recipe = RECIPES[recipeId];
+  return (
+    (!recipe.requiresVm || plan.kind === "vm") &&
+    plan.memoryMb >= recipe.minMemoryMb
+  );
 }
 
 /** Highest positive probability; ties keep catalog order. */

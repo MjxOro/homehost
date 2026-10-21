@@ -40,6 +40,9 @@ type Recipe struct {
 	// Eula names the license the owner must accept; nil when none.
 	Eula *string `json:"eula"`
 	Game bool    `json:"game"`
+	// Connection is how players reach a game: "address" (the box hostname),
+	// "join_code" (a code the game prints) or nil for non-games.
+	Connection *string `json:"connection"`
 }
 
 type SetupStep struct {
@@ -184,13 +187,14 @@ func IsTransientSetupFailure(code, output string) bool {
 	return false
 }
 
-// GameAddressOf is the players' address once a game recipe finished setup.
+// GameAddressOf is the players' address once a game recipe whose players type
+// the hostname finished setup; join-code games (Valheim) have none.
 func GameAddressOf(recipeID *string, setupStatus, subdomain string) *string {
 	if setupStatus != "done" || recipeID == nil {
 		return nil
 	}
 	r := RecipeByID(*recipeID)
-	if r == nil || !r.Game {
+	if r == nil || r.Connection == nil || *r.Connection != "address" {
 		return nil
 	}
 	return &subdomain

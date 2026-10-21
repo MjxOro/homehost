@@ -1005,6 +1005,138 @@
       "want": "java_unavailable"
     },
     {
+      "step": "install_paper",
+      "exitCode": 0,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": null,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": null,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": 1,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": 137,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": 10,
+      "timedOut": false,
+      "want": "apt_failed"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": 11,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": 12,
+      "timedOut": false,
+      "want": "checksum_mismatch"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": 13,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": 14,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "install_paper",
+      "exitCode": 15,
+      "timedOut": false,
+      "want": "java_unavailable"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 0,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": null,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": null,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 1,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 137,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 10,
+      "timedOut": false,
+      "want": "apt_failed"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 11,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 12,
+      "timedOut": false,
+      "want": "checksum_mismatch"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 13,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 14,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "install_fabric",
+      "exitCode": 15,
+      "timedOut": false,
+      "want": "java_unavailable"
+    },
+    {
       "step": "configure_minecraft",
       "exitCode": 0,
       "timedOut": true,
@@ -1066,6 +1198,270 @@
     },
     {
       "step": "configure_minecraft",
+      "exitCode": 15,
+      "timedOut": false,
+      "want": "java_unavailable"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 0,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": null,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": null,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 1,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 137,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 10,
+      "timedOut": false,
+      "want": "apt_failed"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 11,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 12,
+      "timedOut": false,
+      "want": "checksum_mismatch"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 13,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 14,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "install_valheim",
+      "exitCode": 15,
+      "timedOut": false,
+      "want": "java_unavailable"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 0,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": null,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": null,
+      "timedOut": false,
+      "want": "unknown"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 1,
+      "timedOut": false,
+      "want": "unknown"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 137,
+      "timedOut": false,
+      "want": "unknown"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 10,
+      "timedOut": false,
+      "want": "apt_failed"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 11,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 12,
+      "timedOut": false,
+      "want": "checksum_mismatch"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 13,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 14,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "configure_valheim",
+      "exitCode": 15,
+      "timedOut": false,
+      "want": "java_unavailable"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 0,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": null,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": null,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 1,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 137,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 10,
+      "timedOut": false,
+      "want": "apt_failed"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 11,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 12,
+      "timedOut": false,
+      "want": "checksum_mismatch"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 13,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 14,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "start_valheim",
+      "exitCode": 15,
+      "timedOut": false,
+      "want": "java_unavailable"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": 0,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": null,
+      "timedOut": true,
+      "want": "timeout"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": null,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": 1,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": 137,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": 10,
+      "timedOut": false,
+      "want": "apt_failed"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": 11,
+      "timedOut": false,
+      "want": "download_failed"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": 12,
+      "timedOut": false,
+      "want": "checksum_mismatch"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": 13,
+      "timedOut": false,
+      "want": "service_failed"
+    },
+    {
+      "step": "wait_valheim",
+      "exitCode": 14,
+      "timedOut": false,
+      "want": "not_ready"
+    },
+    {
+      "step": "wait_valheim",
       "exitCode": 15,
       "timedOut": false,
       "want": "java_unavailable"
@@ -2073,6 +2469,42 @@
       "want": null
     },
     {
+      "recipeId": "minecraft_paper",
+      "setupStatus": "done",
+      "subdomain": "box.homehost.risktozero.sh",
+      "want": "box.homehost.risktozero.sh"
+    },
+    {
+      "recipeId": "minecraft_paper",
+      "setupStatus": "running",
+      "subdomain": "box.homehost.risktozero.sh",
+      "want": null
+    },
+    {
+      "recipeId": "minecraft_paper",
+      "setupStatus": "pending",
+      "subdomain": "box.homehost.risktozero.sh",
+      "want": null
+    },
+    {
+      "recipeId": "minecraft_fabric",
+      "setupStatus": "done",
+      "subdomain": "box.homehost.risktozero.sh",
+      "want": "box.homehost.risktozero.sh"
+    },
+    {
+      "recipeId": "minecraft_fabric",
+      "setupStatus": "running",
+      "subdomain": "box.homehost.risktozero.sh",
+      "want": null
+    },
+    {
+      "recipeId": "minecraft_fabric",
+      "setupStatus": "pending",
+      "subdomain": "box.homehost.risktozero.sh",
+      "want": null
+    },
+    {
       "recipeId": "minecraft_bedrock",
       "setupStatus": "done",
       "subdomain": "box.homehost.risktozero.sh",
@@ -2094,7 +2526,7 @@
       "recipeId": "valheim",
       "setupStatus": "done",
       "subdomain": "box.homehost.risktozero.sh",
-      "want": "box.homehost.risktozero.sh"
+      "want": null
     },
     {
       "recipeId": "valheim",

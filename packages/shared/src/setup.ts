@@ -44,19 +44,26 @@ export function recipeRequestProblem(
   if (!recipe.installable) return `${recipe.label} can't be installed yet`;
   if (recipe.requiresVm && plan.kind !== "vm")
     return `${recipe.label} needs a VM plan`;
+  if (plan.memoryMb < recipe.minMemoryMb)
+    return `${recipe.label} needs a plan with at least ${recipe.minMemoryMb / 1024} GB of memory`;
   if (recipe.eula !== null && eulaAccepted !== true)
     return `${recipe.label} requires accepting its EULA`;
   return null;
 }
 
-/** Players' address: the box hostname, once a game recipe finished setup. */
+/**
+ * Players' address: the box hostname, once a game recipe whose players type
+ * the hostname finished setup. Join-code games (Valheim) have none.
+ */
 export function gameAddressOf(row: {
   recipeId: string | null;
   setupStatus: string;
   subdomain: string;
 }): string | null {
   if (row.setupStatus !== "done" || row.recipeId === null) return null;
-  return recipeOf(row.recipeId)?.game ? row.subdomain : null;
+  return recipeOf(row.recipeId)?.connection === "address"
+    ? row.subdomain
+    : null;
 }
 
 /** Memory left to the OS outside the Minecraft JVM heap. */
@@ -71,6 +78,13 @@ export function minecraftHeapMb(memoryMb: number): number {
   );
 }
 
+/** Steps that install the JVM a Minecraft recipe runs on. */
+const JVM_STEPS: readonly SetupStepId[] = [
+  "install_java",
+  "install_paper",
+  "install_fabric",
+];
+
 /** Minecraft Java's default port; players type the hostname alone. */
 export const MINECRAFT_PORT = 25565;
 
@@ -84,7 +98,13 @@ export const SETUP_STEP_TIMEOUT_MS: Record<SetupStepId, number> = {
   update_packages: 20 * MINUTE,
   install_java: 15 * MINUTE,
   download_minecraft: 10 * MINUTE,
+  install_paper: 20 * MINUTE,
+  install_fabric: 20 * MINUTE,
   configure_minecraft: 2 * MINUTE,
+  install_valheim: 30 * MINUTE,
+  configure_valheim: 2 * MINUTE,
+  start_valheim: 3 * MINUTE,
+  wait_valheim: 10 * MINUTE,
   install_node: 15 * MINUTE,
   install_python: 15 * MINUTE,
   install_docker: 15 * MINUTE,
@@ -113,7 +133,13 @@ export const SETUP_STEP_DEFAULT_ERROR: Record<SetupStepId, SetupErrorCode> = {
   update_packages: "apt_failed",
   install_java: "apt_failed",
   download_minecraft: "download_failed",
+  install_paper: "download_failed",
+  install_fabric: "download_failed",
   configure_minecraft: "unknown",
+  install_valheim: "download_failed",
+  configure_valheim: "unknown",
+  start_valheim: "service_failed",
+  wait_valheim: "not_ready",
   install_node: "apt_failed",
   install_python: "apt_failed",
   install_docker: "apt_failed",
@@ -185,7 +211,7 @@ export function planSetup(
       id,
       timeoutMs: SETUP_STEP_TIMEOUT_MS[id],
     })),
-    heapMb: recipe.steps.includes("install_java")
+    heapMb: recipe.steps.some((id) => JVM_STEPS.includes(id))
       ? minecraftHeapMb(memoryMb)
       : null,
   };

@@ -48,7 +48,11 @@ const contract = {
   recipes: Object.fromEntries(
     recipeIds.map((id) => [
       id,
-      { eula: RECIPES[id].eula, game: RECIPES[id].game },
+      {
+        eula: RECIPES[id].eula,
+        game: RECIPES[id].game,
+        connection: RECIPES[id].connection,
+      },
     ]),
   ),
   // planSetup per stored recipe and plan, so the worker never re-derives

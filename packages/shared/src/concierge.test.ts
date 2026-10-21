@@ -289,11 +289,11 @@ describe("decideSuggestion", () => {
                 },
               },
             }),
-            nontechnical,
+            technical,
           ),
         ).recipeId,
       ).toBe("valheim");
-      expect(RECIPES.valheim.installable).toBe(false);
+      expect(RECIPES.valheim.installable).toBe(true);
     });
 
     test("games default to Minecraft Java without any positive game probability", () => {
@@ -463,40 +463,82 @@ describe("decideSuggestion", () => {
       }
     });
 
-    test("a future VM-only game upgrades once and preserves ordered warnings", () => {
-      const requiresVm = RECIPES.valheim.requiresVm;
+    test("a recipe needing more memory than the plan upgrades once and preserves ordered warnings", () => {
+      expect(RECIPES.valheim.minMemoryMb).toBe(4096);
+      expect(
+        suggested(
+          decideSuggestion(
+            answers({
+              recipe: { choice: "valheim", probabilities: { valheim: 1 } },
+              abuse: ABUSE_REVIEW,
+              console_player: CONSOLE_MIN,
+            }),
+            technical,
+          ),
+        ),
+      ).toMatchObject({
+        planId: "vm-medium",
+        recipeId: "valheim",
+        warnings: [
+          "needs_review",
+          "upgraded_for_recipe",
+          "console_not_supported",
+        ],
+      });
+    });
+
+    test("a memory-hungry recipe is tier_locked when only technical plans fit", () => {
+      expect(
+        decideSuggestion(
+          answers({
+            recipe: { choice: "valheim", probabilities: { valheim: 1 } },
+          }),
+          nontechnical,
+        ),
+      ).toMatchObject({ outcome: "not_offered", reason: "tier_locked" });
+    });
+
+    test("no available plan with enough memory is no_fitting_plan", () => {
+      const saved = PLANS.map((p) => p.available);
       try {
-        RECIPES.valheim.requiresVm = true;
+        for (const p of PLANS) if (p.memoryMb >= 4096) p.available = false;
+        expect(
+          decideSuggestion(
+            answers({
+              recipe: { choice: "valheim", probabilities: { valheim: 1 } },
+            }),
+            technical,
+          ),
+        ).toMatchObject({ outcome: "not_offered", reason: "no_fitting_plan" });
+      } finally {
+        PLANS.forEach((p, i) => {
+          p.available = saved[i]!;
+        });
+      }
+    });
+
+    test("a VM-only recipe still upgrades with the warning", () => {
+      const requiresVm = RECIPES.minecraft_paper.requiresVm;
+      try {
+        RECIPES.minecraft_paper.requiresVm = true;
         expect(
           suggested(
             decideSuggestion(
               answers({
-                recipe: { choice: "valheim", probabilities: { valheim: 1 } },
-                abuse: ABUSE_REVIEW,
-                console_player: CONSOLE_MIN,
+                recipe: {
+                  choice: "minecraft_paper",
+                  probabilities: { minecraft_paper: 1 },
+                },
               }),
               technical,
             ),
           ),
         ).toMatchObject({
           planId: "vm-medium",
-          recipeId: "valheim",
-          warnings: [
-            "needs_review",
-            "upgraded_for_recipe",
-            "console_not_supported",
-          ],
+          warnings: ["upgraded_for_recipe"],
         });
-        expect(
-          decideSuggestion(
-            answers({
-              recipe: { choice: "valheim", probabilities: { valheim: 1 } },
-            }),
-            nontechnical,
-          ),
-        ).toMatchObject({ outcome: "not_offered", reason: "tier_locked" });
       } finally {
-        RECIPES.valheim.requiresVm = requiresVm;
+        RECIPES.minecraft_paper.requiresVm = requiresVm;
       }
     });
   });

@@ -743,15 +743,34 @@ describe.skipIf(!databaseUrl)("concierge suggest", () => {
         jevReply({
           recipeChoice: "node",
           recipeConfidence: 0.2,
-          recipeProbabilities: { node: 0.7, valheim: 0.2, minecraft_java: 0.1 },
+          recipeProbabilities: {
+            node: 0.7,
+            minecraft_bedrock: 0.2,
+            minecraft_java: 0.1,
+          },
         }),
       ]);
       const res = await post(config(t.fetch), { text: "a game with friends" });
       expect(res.status).toBe(200);
       expect(Suggestion.parse(res.body)).toMatchObject({
         outcome: "suggested",
-        recipeId: "valheim",
+        recipeId: "minecraft_bedrock",
         planId: "container-small",
+      });
+    });
+
+    test("a game that needs more memory than the tier allows is tier locked", async () => {
+      const t = fakeTransport([
+        jevReply({
+          recipeChoice: "valheim",
+          recipeProbabilities: { valheim: 0.9 },
+        }),
+      ]);
+      const res = await post(config(t.fetch), { text: "valheim with friends" });
+      expect(res.status).toBe(200);
+      expect(Suggestion.parse(res.body)).toMatchObject({
+        outcome: "not_offered",
+        reason: "tier_locked",
       });
     });
 
