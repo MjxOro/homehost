@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { RECIPES } from "@homehost/shared";
 import type {
   AgentConversation,
   CreateAccessTokenInput,
@@ -478,6 +479,12 @@ export function useGameConfig(requestId: string, enabled: boolean) {
     queryFn: () => api.getGameConfig(requestId),
     enabled: enabled && requestId.length > 0,
     retry: false,
+    // A restarted Valheim server gets a new join code a few minutes later.
+    refetchInterval: (query) =>
+      query.state.data?.joinCode === null &&
+      RECIPES[query.state.data.recipeId]?.connection === "join_code"
+        ? 20_000
+        : false,
   });
 }
 

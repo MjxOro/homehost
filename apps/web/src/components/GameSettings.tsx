@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   GAME_CONFIGS,
+  RECIPES,
   validateGameConfig,
   type GameConfigField,
   type GameConfigSpec,
@@ -40,13 +41,11 @@ function SettingField({
   id,
   field,
   value,
-  placeholder,
   onChange,
 }: {
   id: string;
   field: GameConfigField;
   value: GameConfigValue | "";
-  placeholder?: string;
   onChange: (value: GameConfigValue) => void;
 }) {
   const [reveal, setReveal] = useState(false);
@@ -130,13 +129,12 @@ function SettingField({
               maxLength={field.maxLength}
               autoComplete={field.secret ? "new-password" : "off"}
               spellCheck={false}
-              placeholder={placeholder}
               onChange={(event) => onChange(event.target.value)}
             />
             {field.secret ? (
               <button
                 type="button"
-                className={BUTTON_GHOST_SM}
+                className={`${BUTTON_GHOST_SM} shrink-0 whitespace-nowrap`}
                 aria-pressed={reveal}
                 onClick={() => setReveal((r) => !r)}
               >
@@ -238,11 +236,15 @@ export function GameSettings({ request }: { request: ServerRequest }) {
                 Players choose Join by code in Valheim and enter this.
               </p>
             </div>
+          ) : RECIPES[config.data.recipeId]?.connection === "join_code" ? (
+            <p className={FIELD_HINT} role="status">
+              Waiting for the join code. It shows up here a few minutes after
+              the server starts.
+            </p>
           ) : null}
           <div className="grid gap-4 sm:grid-cols-2">
             {spec.fields.map((field) => {
               const id = `cfg-${request.id}-${field.key}`;
-              const secret = field.type === "string" && field.secret;
               const stored = current[field.key] ?? "";
               return (
                 <SettingField
@@ -252,11 +254,8 @@ export function GameSettings({ request }: { request: ServerRequest }) {
                   value={
                     Object.hasOwn(edits, field.key)
                       ? (edits[field.key] ?? "")
-                      : secret
-                        ? ""
-                        : stored
+                      : stored
                   }
-                  placeholder={secret ? "Unchanged. Type to set a new one" : undefined}
                   onChange={(value) => edit(field, value)}
                 />
               );

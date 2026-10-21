@@ -115,11 +115,20 @@ Fabric) in `/opt/minecraft/server.properties`, Valheim in
 file is untouched. Values are validated (`validateGameConfig`), escaped
 (properties: `\` and non-ASCII as `\uXXXX`; env: `KEY="v"` with `\` and `"`
 escaped), written to `<path>.homehost-incoming` by `write_file`, merged by
-`config-set`, and the unit is restarted.
+`config-set`, and the unit is restarted. Minecraft rewrites
+`server.properties` itself on start, so non-ASCII text ends up as plain UTF-8
+in the file.
+
+Secret fields (Valheim's join password) are different from service env values:
+the owner needs to share them with players, so `GET /api/requests/:id/config`
+returns them to the owner and the settings form shows them masked with a Show
+button. They still never reach the chat agent (`read_game_config` leaves them
+out), and the read passes through `machine_execs.stdout`, which is purged 24
+hours after the operation.
 
 ## What is never stored or shown
 
-Env values, secret game settings and pasted tokens are never in the database
+Env values and pasted tokens are never in the database
 (only key names in `services.env_set`), never in logs, never returned by any
 route, and never visible to the chat agent: chat refuses token-shaped text and
 the proposal tools reject secrets. The only carrier is `machine_execs.input`
