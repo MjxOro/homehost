@@ -1,4 +1,6 @@
 import type { RecipeId } from "./concierge-catalog.js";
+import type { GameConfigValue } from "./game-config.js";
+import type { ServiceSpec } from "./services.js";
 
 export const AGENT_TEXT_MAX = 2000;
 export const SECRET_GUARD_COPY =
@@ -11,10 +13,23 @@ export interface ServerProposal {
   planId: string;
   recipeId: RecipeId;
 }
+/** A service the agent proposes for one of the user's running servers. */
+export interface ServiceProposal {
+  requestId: string;
+  spec: ServiceSpec;
+}
+/** A settings change the agent proposes for a game server. */
+export interface ConfigProposal {
+  requestId: string;
+  /** Only the changed keys, already validated against GAME_CONFIGS. */
+  values: Record<string, GameConfigValue>;
+}
 export interface AgentToolResult {
   ok: boolean;
   message?: string;
   proposal?: ServerProposal;
+  serviceProposal?: ServiceProposal;
+  configProposal?: ConfigProposal;
   [key: string]: unknown;
 }
 export interface AgentMessage {

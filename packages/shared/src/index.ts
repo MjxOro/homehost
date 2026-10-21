@@ -38,6 +38,8 @@ export * from "./concierge-catalog.js";
 export * from "./setup.js";
 export * from "./agent-chat.js";
 export * from "./agent-access.js";
+export * from "./services.js";
+export * from "./game-config.js";
 export { containsSecret } from "./secrets.js";
 
 export {
