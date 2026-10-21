@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
+import { toDesktopHostname, toSubdomain } from "./provisioning.js";
 import { containsSecret } from "./secrets.js";
 
 const random = (n: number) => randomBytes(n).toString("base64url");
@@ -38,6 +39,19 @@ describe("secret guard", () => {
       "I haven't got a token yet. Where do I get one?",
     ])
       expect(containsSecret(text)).toBe(false);
+  });
+  test("accepts box hostnames but not tokens dressed up like them", () => {
+    for (let i = 0; i < 50; i++) {
+      const host = toSubdomain(
+        "Minecraft Server",
+        "operator",
+        "dev.homehost.example",
+        randomUUID(),
+      );
+      expect(containsSecret(`ssh root@${host}`)).toBe(false);
+      expect(containsSecret(toDesktopHostname(host))).toBe(false);
+    }
+    expect(containsSecret(`my-bot-${random(40)}`)).toBe(true);
   });
   test("detects tokens next to punctuation and multiline private-key headers", () => {
     expect(

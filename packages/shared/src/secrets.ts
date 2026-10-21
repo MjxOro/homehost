@@ -28,6 +28,10 @@ export function containsSecret(text: string): boolean {
     const value = match[0];
     // Request/conversation ids are safe to discuss.
     if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)) continue;
+    // So are box hostnames: `<server>-<owner>-<request id hex>` (toSubdomain),
+    // optionally `-vnc` (toDesktopHostname). Only a lowercase hex tail
+    // qualifies, so mixed-case tokens behind slug prefixes are still caught.
+    if (/^(?:[a-z0-9]+-){2,}[0-9a-f]{28,32}(?:-vnc)?$/.test(value)) continue;
     if (/^[0-9a-f]{40,}$/i.test(value) && entropy(value) >= 3.5) return true;
     const classes = [/[a-z]/, /[A-Z]/, /\d/, /[_+/=-]/].filter((p) =>
       p.test(value),
