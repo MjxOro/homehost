@@ -25,7 +25,7 @@ infra/
 | Host procedures | `host/README.md` | DNS records, CF token, worker drop-in, FORWARD rules |
 | Prod deploy | `prod/compose.yml`, `prod/rollout.sh`, `prod/api-entrypoint.sh` | `bun run prod:deploy` (pull, build with `TAG`, edge up, rolling update); see `docs/deploy.md` |
 | Dev stack | `dev/compose.yml`, `dev/api-entrypoint.sh`, `dev/check.sh` | `bun run dev:check` |
-| Edge routes | `prod/compose.yml` labels (panel), `traefik/routes/` (desktops, other sites) | HTTP only (no TCP routes, per V6-only policy); label routes only for compose project `homehost-prod` |
+| Edge routes | `prod/compose.yml` labels (panel), `traefik/routes/` (worker-written `gui-*.yml` desktops and `apps-<env>.yml` service web apps, other sites) | HTTP only (no TCP routes, per V6-only policy); label routes only for compose project `homehost-prod`; resolvers `letsencrypt` (DNS-01, our zone) and `letsencrypt-http` (HTTP-01, custom domains) |
 
 ## GOTCHAS
 - `prod:deploy` only pulls, then runs `prod:release`: a fresh `bun run` that reads the pulled `package.json`. Deploy steps belong in `prod:release`; anything added to `prod:deploy` itself runs one deploy late.

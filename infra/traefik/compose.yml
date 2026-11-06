@@ -34,6 +34,12 @@ services:
       - --certificatesresolvers.letsencrypt.acme.dnschallenge.delaybeforecheck=10
       - --certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:?set ACME_EMAIL in infra/private/traefik.env}
       - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      # Custom domains on managed services (docs/services.md): HTTP-01 on
+      # :80, one certificate per verified domain. The DNS-01 resolver above
+      # only works for our own Cloudflare zone.
+      - --certificatesresolvers.letsencrypt-http.acme.httpchallenge.entrypoint=web
+      - --certificatesresolvers.letsencrypt-http.acme.email=${ACME_EMAIL:?set ACME_EMAIL in infra/private/traefik.env}
+      - --certificatesresolvers.letsencrypt-http.acme.storage=/letsencrypt/acme.json
       - --accesslog=true
     volumes:
       - ./routes:/etc/traefik/routes:ro
