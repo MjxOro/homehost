@@ -6,19 +6,20 @@ Go host-side provisioning loop: leases `provision_jobs` from Postgres and drives
 
 ## WHERE TO LOOK
 
-| Task                                         | Location                                                      | Notes                                                                       |
-| -------------------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| Entry, env parsing, signals                  | `main.go`                                                     | builds `worker.Config`, connects pgx pool (max 4) + Incus socket            |
-| Main loop, job dispatch                      | `internal/worker/worker.go`, `jobs.go`                        | `Run()` -> `tick()` -> `leaseJob()` -> `handle(job)` switch on `job.action` |
-| SQL                                          | `internal/worker/store.go`                                    | raw pgx SQL, ids cast `::text`                                              |
-| Incus calls                                  | `internal/incus/incus.go`                                     | implements `worker.Incus` (`internal/worker/ports.go`) on the unix socket   |
-| Project / instance naming                    | `projectOf`, `projectForReq`, `instanceNameOf` in `worker.go` | dev vs prod placement                                                       |
-| Cloud-init, container sshd, netplan          | `internal/worker/access.go`                                   |                                                                             |
-| Desktop (KasmVNC / Omarchy) + Traefik routes | `internal/worker/desktop.go`                                  |                                                                             |
-| Setup recipes                                | `internal/worker/recipes.go`                                  | `setupScript` text/template step scripts                                    |
-| Agent exec pool (`machine_execs`)            | `internal/worker/execs.go`                                    | claim/run/finish, recovery, purge; contract in `docs/agent-access.md`       |
-| Cloudflare AAAA + DoH                        | `internal/worker/cloudflare.go`                               | `worker.DNS`; nil without `CF_DNS_API_TOKEN`                                |
-| Shared catalog + ported helpers              | `internal/contract`                                           | `contract.json` + `testdata/vectors.json` are generated, never hand-edited  |
+| Task                                          | Location                                                      | Notes                                                                              |
+| --------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Entry, env parsing, signals                   | `main.go`                                                     | builds `worker.Config`, connects pgx pool (max 4) + Incus socket                   |
+| Main loop, job dispatch                       | `internal/worker/worker.go`, `jobs.go`                        | `Run()` -> `tick()` -> `leaseJob()` -> `handle(job)` switch on `job.action`        |
+| SQL                                           | `internal/worker/store.go`                                    | raw pgx SQL, ids cast `::text`                                                     |
+| Incus calls                                   | `internal/incus/incus.go`                                     | implements `worker.Incus` (`internal/worker/ports.go`) on the unix socket          |
+| Project / instance naming                     | `projectOf`, `projectForReq`, `instanceNameOf` in `worker.go` | dev vs prod placement                                                              |
+| Cloud-init, container sshd, netplan           | `internal/worker/access.go`                                   |                                                                                    |
+| Desktop (KasmVNC / Omarchy) + Traefik routes  | `internal/worker/desktop.go`                                  |                                                                                    |
+| Managed-service web routes (`apps-<env>.yml`) | `internal/worker/approutes.go`                                | 5s loop derives the file from `services`/`service_domains`; written only on change |
+| Setup recipes                                 | `internal/worker/recipes.go`                                  | `setupScript` text/template step scripts                                           |
+| Agent exec pool (`machine_execs`)             | `internal/worker/execs.go`                                    | claim/run/finish, recovery, purge; contract in `docs/agent-access.md`              |
+| Cloudflare AAAA + DoH                         | `internal/worker/cloudflare.go`                               | `worker.DNS`; nil without `CF_DNS_API_TOKEN`                                       |
+| Shared catalog + ported helpers               | `internal/contract`                                           | `contract.json` + `testdata/vectors.json` are generated, never hand-edited         |
 
 ## RUNTIME FACTS
 

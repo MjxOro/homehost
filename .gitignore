@@ -14,6 +14,8 @@ playwright-report/
 test-results/
 # Worker-written per-desktop Traefik routes (one per VM, removed on teardown).
 infra/traefik/routes/gui-*.yml
+# Worker-written managed-service web app routes (one per env).
+infra/traefik/routes/apps-*.yml
 # Prod worker binary, built by infra/worker/restart.sh on deploy.
 apps/worker/bin/
 # homehost CLI binaries, built by `bun run cli:build`.

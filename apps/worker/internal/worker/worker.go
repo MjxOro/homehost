@@ -35,7 +35,8 @@ type Config struct {
 	// BaseDomain, when set, scopes the worker to requests whose subdomain
 	// sits under it; other-env jobs are requeued untouched.
 	BaseDomain string
-	// RoutesDir receives per-desktop-VM Traefik route files.
+	// RoutesDir receives Traefik route files: one per desktop VM
+	// (gui-<instance>.yml) and the env's apps-<Env>.yml for managed services.
 	RoutesDir string
 	// ExecConcurrency is how many agent operations (machine_execs) run at
 	// once, beside the serial provisioning loop.
@@ -156,6 +157,11 @@ func (w *Worker) Run() error {
 		defer close(execs)
 		w.runExecs(ctx)
 	}()
+	appRoutes := make(chan struct{})
+	go func() {
+		defer close(appRoutes)
+		w.runAppRoutes(ctx)
+	}()
 	w.log.Printf("worker up (%s): listening + polling provision_jobs", w.cfg.Env)
 	for !w.shuttingDown() {
 		if err := w.tick(ctx); err != nil {
@@ -164,6 +170,7 @@ func (w *Worker) Run() error {
 		}
 	}
 	<-execs
+	<-appRoutes
 	w.log.Print("worker down")
 	return nil
 }
