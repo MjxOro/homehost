@@ -24,6 +24,9 @@ types live in `packages/shared/src/services.ts` and `game-config.ts`.
 5. The chat agent proposes a service (`propose_service`) or a settings change
    (`propose_config_change`); the card's button calls the routes below with
    `proposalMessageId`.
+6. A web app gets a **port** (on create, or `PUT /api/services/:id/port`) and
+   with it a public `https://` address; the owner can add **custom domains**
+   to it. See [Web addresses](#web-addresses).
 
 ## Routes
 
@@ -38,6 +41,10 @@ not_found`. Writes need an approved account (`403 AccountPending`). Errors are
 | `PUT /api/services/:id/env` | `ManagedService`; restarts the unit if active |
 | `POST /api/services/:id/actions` | `ManagedService` (`deploy`, `start`, `stop`, `restart`) |
 | `GET /api/services/:id/logs` | `ServiceLogs` |
+| `PUT /api/services/:id/port` | `ManagedService`; `{port: null}` removes the web address |
+| `POST /api/services/:id/domains` | `201 ServiceDomain` (`pending`) |
+| `POST /api/services/:id/domains/:domainId/verify` | `VerifyServiceDomainResponse` (`200` whether or not the check passed) |
+| `DELETE /api/services/:id/domains/:domainId` | `204` |
 | `DELETE /api/services/:id` | `204`; row removed even if the box can't be cleaned |
 | `GET /api/requests/:id/config` | `GameConfigResponse` (Valheim includes `joinCode`) |
 | `PUT /api/requests/:id/config` | `GameConfigResponse` after writing and restarting the game unit |
@@ -52,8 +59,11 @@ not_found`. Writes need an approved account (`403 AccountPending`). Errors are
 | 409 | `env_missing` | deploy with required variables unset |
 | 409 | `busy` | a deploy is in progress |
 | 409 | `not_deployed` | start/stop/restart before the first successful deploy |
+| 409 | `no_port` | a custom domain on a service without a port |
+| 409 | `domain_exists`, `domain_limit` | this user already added that domain / holds 10 domains |
 | 429 | `ops_busy` | 4 panel operations already in flight for this user |
 | 502 | `exec_failed` | the box ran the operation and it failed |
+| 503 | `dns_unavailable` | the DNS lookup for a domain check failed; try again |
 | 504 | `exec_timeout` | no worker finished it in time |
 
 Stable `error` on a failed service: `runtime_missing`, `clone_failed`,
@@ -90,15 +100,16 @@ files) fails as `unknown` after 3 minutes.
 | Path | Contents |
 | --- | --- |
 | `/usr/local/lib/homehost/hh` | the guest tool |
-| `/etc/homehost/services/<name>/` (root, 0700) | `runtime`, `repo_url`, `repo_ref`, `install`, `start`, `env` (0600) |
+| `/etc/homehost/services/<name>/` (root, 0700) | `runtime`, `repo_url`, `repo_ref`, `install`, `start`, `port`, `env` (0600), `port.env` (`PORT=<port>`) |
 | `/opt/homehost/services/<name>/app` | the code, owned by the service user; Python gets `.venv` |
 | `/opt/homehost/services/<name>/start` | readable copy of the start command (not secret) |
-| `/etc/systemd/system/hh-<name>.service` | `User=hh-<name>` (shortened with a hash if over 32 characters), `EnvironmentFile=-.../env`, `Restart=on-failure`, `RestartSec=5` |
+| `/etc/systemd/system/hh-<name>.service` | `User=hh-<name>` (shortened with a hash if over 32 characters), `EnvironmentFile=-.../env` then `-.../port.env` (the panel's `PORT` wins), `Restart=on-failure`, `RestartSec=5` |
 
 Subcommands: `service-deploy`, `service-exec`, `service-env`, `service-ctl
-<name> start|stop|restart`, `service-state`, `service-logs <name> <n>`,
-`service-remove`, `config-get <format> <path> <keys...>`, `config-set <format>
-<path> <owner> <unit>`, `join-code`. Deploy exit codes: 20 runtime missing
+<name> start|stop|restart`, `service-port <name>` (applies a port bundle,
+rewrites the unit and restarts it if active), `service-state`, `service-logs
+<name> <n>`, `service-remove`, `config-get <format> <path> <keys...>`,
+`config-set <format> <path> <owner> <unit>`, `join-code`. Deploy exit codes: 20 runtime missing
 (Node needs `node`+`npm`, Python `python3`+`venv`, Docker `docker compose`), 21
 clone failed, 22 install failed, 23 start failed (the unit must stay active for
 15 seconds; a failing unit is stopped so it doesn't loop on a bad token).
@@ -106,6 +117,73 @@ Default installs: Node `npm ci --omit=dev` with a lockfile, else `npm install
 --omit=dev`; Python `pip install -r requirements.txt` inside `.venv`; Docker
 `docker compose build` when a compose file exists. `config-get/set` only accept
 the two managed paths.
+
+## Web addresses
+
+A service with a `port` is a web app. The panel sets `PORT=<port>` for its
+unit; the app must listen on `0.0.0.0` (not `127.0.0.1`) at that port. Docker
+services publish it themselves (`ports: ["${PORT}:3000"]` reads it from the
+environment).
+
+**Its address.** Every service row has `hostname`, set by a database trigger
+(migration 0023): `<name>-<first 8 hex of the service id>.<box base domain>`,
+for example `shop-3fa9c2e1.homehost.risktozero.sh`. It is one flat label, so
+the existing `*.<base>` wildcard sends it to the edge over IPv4 and IPv6 and
+the edge's wildcard certificate covers it: no DNS record or certificate per
+app. Its last segment is 8 hex characters, so it never equals a box label (32
+hex) or a desktop label (`-vnc`). `ManagedService.url` is
+`https://<hostname>` while the service has a port.
+
+**Routing.** The host worker renders every routable service of its env into
+one Traefik file, `infra/traefik/routes/apps-<WORKER_ENV>.yml`
+(`apps/worker/internal/worker/approutes.go`), re-reading the database every
+5 seconds and rewriting the file only when it changes. Traefik terminates TLS
+and proxies plain HTTP to the box's private IPv4 (`server_requests.ipv4`) at
+the port; `http://` redirects to `https://`. A service is routed only while:
+
+- it has a port,
+- its box is `running` with a known IPv4,
+- its owner is approved (or an operator). Suspending a user takes their web
+  apps offline within seconds.
+
+A stopped box or a removed port drops the router: the address answers `404`.
+A running box whose app is down answers `502`. SSH, game ports and anything
+that is not HTTP stay on the box's own IPv6 address; the edge only carries
+HTTP(S), including WebSockets.
+
+**Custom domains.** The owner adds a domain (`POST .../domains`); the panel
+normalizes it (lowercase, punycode, no scheme/path/port) and refuses names
+under our own base domain. Each user can hold 10. The domain shows two
+records to create at the owner's DNS provider:
+
+| Type | Name | Value |
+| --- | --- | --- |
+| `CNAME` | `shop.example.com` | the service's hostname |
+| `TXT` | `_homehost.shop.example.com` | `homehost-verify=<token>` |
+
+A root domain (`example.com`) cannot hold a CNAME: use the provider's
+ALIAS/CNAME flattening. A proxied record (Cloudflare's orange cloud) hides
+the edge and fails the check: it must be DNS-only. **Check DNS**
+(`.../verify`) asks Cloudflare's DNS-over-HTTPS resolver:
+
+- `ownership`: the TXT carries this claim's token,
+- `routing`: every A/AAAA answer for the domain is an address of the edge
+  (the answers for the service's own hostname).
+
+Both `ok` makes the domain `active`; anything else leaves it unchanged.
+Several users may hold a pending claim on the same name, but only one is
+active: whoever proves control of the DNS last takes it over, and the
+previous holder's claim drops back to `pending`. The TXT record stops someone
+claiming a domain that already points at us for someone else. An active
+domain gets its own Let's Encrypt certificate from the edge's HTTP-01
+resolver (`letsencrypt-http` in `infra/traefik/compose.yml`) the first time
+it is routed. If the owner later points the domain elsewhere, renewal fails
+and Traefik logs it; removing the domain stops that.
+
+Same-site note: app addresses share the registrable domain with the panel.
+Panel cookies are `__Host-` (host-only, cannot be overwritten from a sibling)
+and every mutation checks `Origin`, so a hostile app cannot act as the
+visitor on the panel.
 
 ## Game settings
 

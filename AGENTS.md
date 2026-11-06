@@ -87,7 +87,8 @@ Child guides: `apps/api/AGENTS.md`, `apps/web/AGENTS.md`, `apps/worker/AGENTS.md
 
 - Hosts get a stable IPv6 from `IPV6_PREFIX` + Cloudflare AAAA. `ssh root@<sub>...:22` — no `-p`, no ProxyCommand, no NAT, no Traefik TCP routes.
 - Container v6 is configured in-guest (netplan); `incus config device override eth0 ipv6.address` is rejected by the bridge — don't try.
-- Keep the `ssh_port` DB column. Never surface ports in UI, types, or API responses.
+- Keep the `ssh_port` DB column. Never surface SSH ports in UI, types, or API responses (a managed service's app `port` is user config, not an SSH port).
+- The edge proxies HTTP only, in two worker-written cases: desktops (`gui-*.yml`) and managed-service web apps (`apps-<env>.yml`, `docs/services.md#web-addresses`).
 
 ## Workflow
 

@@ -41,8 +41,11 @@ Panel edge: Traefik serves the panel hostname with Let's Encrypt DNS-01
 committed; see `infra/traefik/compose.yml`). The panel routes from labels on
 the prod api/web containers (`infra/prod/compose.yml`). The worker never writes
 per-server SSH route files: boxes are reached directly over IPv6, never
-proxied through Traefik. Desktop GUI VMs are the single exception (see
-below): the worker owns per-desktop `gui-<instanceName>.yml` files only.
+proxied through Traefik. Two HTTP exceptions, both written by the worker:
+desktop GUI VMs (per-desktop `gui-<instanceName>.yml`, see below) and web
+apps of managed services (one `apps-<env>.yml` per env, see
+[services.md](services.md#web-addresses)). Both proxy HTTP to the box's
+private IPv4; SSH, game ports and other TCP/UDP never go through the edge.
 
 Keep names flat (`<server>-<owner>-<id>.lab...`) so one Let's Encrypt
 certificate for `*.lab.yourdomain.com` covers them. Cloudflare Universal SSL
@@ -116,3 +119,14 @@ VMs in `tenant-dev-*` projects; the host systemd worker
 `tenant-*` projects. Pre-split dev VMs (legacy names) stay put and keep
 working; only new dev rows take the `dev-req-*` shape. The retired
 showcase DB (`55432`, no listener) must never be a worker target.
+
+## Web apps (managed services)
+
+A managed service with a port is served at
+`<service>-<8 hex>.<base>`, a flat name the `*.<base>` wildcard sends to the
+edge, with the wildcard certificate. Custom domains CNAME to that name and
+get a per-domain certificate from the `letsencrypt-http` resolver (HTTP-01
+on :80; Let's Encrypt validates over IPv6 when the name has an AAAA). The
+worker re-renders `apps-<env>.yml` from the database every 5s: routes follow
+box start/stop, IPv4 changes, port changes and teardown without jobs.
+Details and the verification rules: [services.md](services.md#web-addresses).
