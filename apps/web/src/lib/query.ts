@@ -449,6 +449,52 @@ export function useServiceAction(requestId: string) {
   });
 }
 
+export function useSetServicePort(requestId: string) {
+  const upsert = useUpsertService(requestId);
+  return useMutation({
+    mutationFn: (input: { serviceId: string; port: number | null }) =>
+      api.setServicePort(input.serviceId, input.port),
+    onSuccess: upsert,
+  });
+}
+
+/** Domains live inside the service, so every domain change refetches the list. */
+function useInvalidateServices(requestId: string) {
+  const queryClient = useQueryClient();
+  return () =>
+    queryClient.invalidateQueries({
+      queryKey: [...queryKeys.services, requestId],
+    });
+}
+
+export function useAddServiceDomain(requestId: string) {
+  const invalidate = useInvalidateServices(requestId);
+  return useMutation({
+    mutationFn: (input: { serviceId: string; hostname: string }) =>
+      api.addServiceDomain(input.serviceId, input.hostname),
+    onSuccess: invalidate,
+  });
+}
+
+/** Resolves with the check too; the card renders it, the list refreshes. */
+export function useVerifyServiceDomain(requestId: string) {
+  const invalidate = useInvalidateServices(requestId);
+  return useMutation({
+    mutationFn: (input: { serviceId: string; domainId: string }) =>
+      api.verifyServiceDomain(input.serviceId, input.domainId),
+    onSuccess: invalidate,
+  });
+}
+
+export function useDeleteServiceDomain(requestId: string) {
+  const invalidate = useInvalidateServices(requestId);
+  return useMutation({
+    mutationFn: (input: { serviceId: string; domainId: string }) =>
+      api.deleteServiceDomain(input.serviceId, input.domainId),
+    onSuccess: invalidate,
+  });
+}
+
 export function useDeleteService(requestId: string) {
   const queryClient = useQueryClient();
   return useMutation({

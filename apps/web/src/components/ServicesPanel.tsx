@@ -12,7 +12,10 @@ import {
   SERVICE_TEMPLATE_IDS,
   SetServiceEnvBody,
   SERVICES_PER_SERVER_MAX,
+  SERVICE_DOMAINS_PER_USER_MAX,
   type ManagedService,
+  type ServiceDomain,
+  type ServiceDomainCheck,
   type ServerRequest,
   type ServiceEnvKey,
   type ServiceRuntime,
@@ -24,13 +27,18 @@ import {
   serviceRequestErrorCopy,
   serviceStatusLabel,
 } from "../lib/concierge";
+import { isApiError } from "../lib/api";
 import {
+  useAddServiceDomain,
   useCreateService,
   useDeleteService,
+  useDeleteServiceDomain,
   useServiceAction,
   useServiceLogs,
   useServices,
   useSetServiceEnv,
+  useSetServicePort,
+  useVerifyServiceDomain,
 } from "../lib/query";
 import { PlusIcon, Spinner, TrashIcon, XIcon } from "./icons";
 import {
@@ -298,6 +306,434 @@ function LogsViewer({ serviceId }: { serviceId: string }) {
   );
 }
 
+const PORT_PROBLEM = "Use a whole number from 1 to 65535.";
+const WEB_LINK =
+  "inline-flex min-h-11 items-center text-[14px] font-[650] text-accent underline [overflow-wrap:anywhere] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent";
+
+/** Empty = no port; a valid port = the number; anything else = "invalid". */
+function parsePort(text: string): number | undefined | "invalid" {
+  const trimmed = text.trim();
+  if (trimmed === "") return undefined;
+  if (!/^\d{1,5}$/.test(trimmed)) return "invalid";
+  const port = Number(trimmed);
+  return port >= 1 && port <= 65535 ? port : "invalid";
+}
+
+const WEB_ERROR_COPY: Record<string, string> = {
+  no_port: "Give this service a web port before adding a domain.",
+  domain_exists: "You already added that domain.",
+  domain_limit: `You can add up to ${SERVICE_DOMAINS_PER_USER_MAX} custom domains. Remove one first.`,
+  dns_unavailable:
+    "We couldn't look up DNS records just now. Try again in a minute.",
+};
+
+/** Copy for a failed port or domain request; `invalid` carries the API's message. */
+function webErrorCopy(error: unknown): string {
+  if (isApiError(error) && Object.hasOwn(WEB_ERROR_COPY, error.code))
+    return WEB_ERROR_COPY[error.code] ?? serviceRequestErrorCopy(error);
+  return serviceRequestErrorCopy(error);
+}
+
+function checkCopy(check: ServiceDomainCheck, verified: boolean): string {
+  if (verified) return "Verified. Your domain is live.";
+  if (check.ownership === "missing")
+    return "Ownership record missing: we couldn't find the TXT record yet. DNS changes can take a few minutes.";
+  if (check.routing === "elsewhere")
+    return "This domain points somewhere else. Point it at the address below, and turn off any proxy.";
+  if (check.routing === "missing")
+    return "Not found yet: the domain has no address record pointing here. DNS changes can take a few minutes.";
+  return "We couldn't confirm the domain yet. Try again in a minute.";
+}
+
+function CopyButton({ text, label }: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      className={BUTTON_OUTLINE_SM}
+      aria-label={`Copy ${label}`}
+      onClick={() => {
+        void navigator.clipboard
+          .writeText(text)
+          .then(() => {
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 2000);
+          })
+          .catch(() => setCopied(false));
+      }}
+    >
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
+function DomainBadge({ status }: { status: string }) {
+  let tone = "border-line-strong text-text-2";
+  let label = "Unknown";
+  if (status === "active") {
+    tone = "border-[rgba(94,201,143,0.4)] bg-ok-dim text-ok";
+    label = "Active";
+  } else if (status === "pending") {
+    tone = "border-line-strong text-pending";
+    label = "Waiting for DNS";
+  }
+  return <span className={`${BADGE} ${tone}`}>{label}</span>;
+}
+
+function DomainRow({
+  requestId,
+  serviceId,
+  domain,
+}: {
+  requestId: string;
+  serviceId: string;
+  domain: ServiceDomain;
+}) {
+  const verify = useVerifyServiceDomain(requestId);
+  const remove = useDeleteServiceDomain(requestId);
+  const [confirm, setConfirm] = useState(false);
+  const active = domain.status === "active";
+  const pending = domain.status === "pending";
+  const result = verify.data;
+  return (
+    <li className="flex flex-col gap-2.5 rounded-control border border-line p-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        {active ? (
+          <a
+            className={WEB_LINK}
+            href={`https://${domain.hostname}`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            {domain.hostname}
+          </a>
+        ) : (
+          <span className="font-mono text-[13.5px] [overflow-wrap:anywhere]">
+            {domain.hostname}
+          </span>
+        )}
+        <DomainBadge status={domain.status} />
+      </div>
+      {pending ? (
+        <>
+          <p className={FIELD_HINT}>
+            Add these two records at your DNS provider, then check.
+          </p>
+          <ul className="m-0 flex list-none flex-col gap-2 p-0">
+            {domain.records.map((record) => (
+              <li
+                key={`${record.type}-${record.name}`}
+                className="flex flex-col gap-1.5 rounded-control bg-ink-2 p-2.5"
+              >
+                <span className="text-[12.5px] font-semibold text-text-2">
+                  {record.type} record
+                </span>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="text-[12.5px] text-text-3">Name</span>
+                  <code className="font-mono text-[12.5px] [overflow-wrap:anywhere]">
+                    {record.name}
+                  </code>
+                  <CopyButton text={record.name} label={`${record.type} name`} />
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="text-[12.5px] text-text-3">Value</span>
+                  <code className="font-mono text-[12.5px] [overflow-wrap:anywhere]">
+                    {record.value}
+                  </code>
+                  <CopyButton
+                    text={record.value}
+                    label={`${record.type} value`}
+                  />
+                </div>
+              </li>
+            ))}
+          </ul>
+          <p className={FIELD_HINT}>
+            A root domain (like example.com) can't use a CNAME unless your DNS
+            provider supports ALIAS or CNAME flattening. If your provider
+            proxies records (Cloudflare's orange cloud), set them to DNS-only.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className={BUTTON_OUTLINE_SM}
+              disabled={verify.isPending}
+              onClick={() =>
+                verify.mutate({ serviceId, domainId: domain.id })
+              }
+            >
+              {verify.isPending ? <Spinner className="spinner-sm" /> : null}
+              Check DNS
+            </button>
+          </div>
+          {result && result.domain.id === domain.id ? (
+            <p
+              className={
+                result.domain.status === "active"
+                  ? "m-0 text-[13px] leading-[1.5] text-ok"
+                  : "m-0 text-[13px] leading-[1.5] text-pending"
+              }
+              role="status"
+            >
+              {checkCopy(result.check, result.domain.status === "active")}
+            </p>
+          ) : null}
+        </>
+      ) : null}
+      {!active && !pending ? (
+        <p className={FIELD_HINT}>This domain is in a state we don't recognise.</p>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        {confirm ? (
+          <>
+            <span className="text-[13px] text-text-2">
+              Remove {domain.hostname}?
+            </span>
+            <button
+              type="button"
+              className={BUTTON_DANGER_SM}
+              disabled={remove.isPending}
+              onClick={() =>
+                remove.mutate({ serviceId, domainId: domain.id })
+              }
+            >
+              {remove.isPending ? <Spinner className="spinner-sm" /> : null}
+              Yes, remove
+            </button>
+            <button
+              type="button"
+              className={BUTTON_GHOST_SM}
+              onClick={() => setConfirm(false)}
+            >
+              Keep it
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className={BUTTON_DANGER_SM}
+            onClick={() => setConfirm(true)}
+          >
+            Remove
+          </button>
+        )}
+      </div>
+      {verify.isError ? (
+        <p className={FORM_ERROR} role="alert">
+          {webErrorCopy(verify.error)}
+        </p>
+      ) : null}
+      {remove.isError ? (
+        <p className={FORM_ERROR} role="alert">
+          {webErrorCopy(remove.error)}
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
+function DomainsSection({
+  requestId,
+  service,
+}: {
+  requestId: string;
+  service: ManagedService;
+}) {
+  const add = useAddServiceDomain(requestId);
+  const [hostname, setHostname] = useState("");
+  const inputId = `svc-domain-${service.id}`;
+  return (
+    <div className="flex flex-col gap-2.5">
+      <h5 className={`${FIELD_LABEL} m-0`}>Custom domains</h5>
+      {service.domains.length > 0 ? (
+        <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+          {service.domains.map((domain) => (
+            <DomainRow
+              key={domain.id}
+              requestId={requestId}
+              serviceId={service.id}
+              domain={domain}
+            />
+          ))}
+        </ul>
+      ) : null}
+      <form
+        className="flex flex-col gap-1.5"
+        noValidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (hostname.trim() === "") return;
+          add.mutate(
+            { serviceId: service.id, hostname: hostname.trim() },
+            { onSuccess: () => setHostname("") },
+          );
+        }}
+      >
+        <label htmlFor={inputId} className={FIELD_HINT}>
+          Use your own domain, like app.example.com.
+        </label>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input
+            id={inputId}
+            className={`${FIELD_INPUT} font-mono sm:flex-1`}
+            value={hostname}
+            inputMode="url"
+            placeholder="app.example.com"
+            spellCheck={false}
+            autoCapitalize="off"
+            onChange={(event) => setHostname(event.target.value)}
+          />
+          <button
+            type="submit"
+            className={BUTTON_OUTLINE_SM}
+            disabled={add.isPending || hostname.trim() === ""}
+          >
+            {add.isPending ? <Spinner className="spinner-sm" /> : null}
+            Add domain
+          </button>
+        </div>
+        {add.isError ? (
+          <p className={FORM_ERROR} role="alert">
+            {webErrorCopy(add.error)}
+          </p>
+        ) : null}
+      </form>
+    </div>
+  );
+}
+
+function PortEditor({
+  requestId,
+  service,
+}: {
+  requestId: string;
+  service: ManagedService;
+}) {
+  const setPort = useSetServicePort(requestId);
+  const [text, setText] = useState(service.port === null ? "" : String(service.port));
+  const [problem, setProblem] = useState<string | null>(null);
+  const inputId = `svc-port-${service.id}`;
+  const deploying = service.status === "deploying";
+  const save = () => {
+    const parsed = parsePort(text);
+    if (parsed === "invalid" || parsed === undefined) {
+      setProblem(PORT_PROBLEM);
+      return;
+    }
+    setProblem(null);
+    setPort.mutate({ serviceId: service.id, port: parsed });
+  };
+  return (
+    <div className="flex flex-col gap-1.5">
+      <label htmlFor={inputId} className={FIELD_HINT}>
+        {service.port === null
+          ? "Web port. For web apps: listen on 0.0.0.0 and the port in $PORT."
+          : "Web port"}
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          id={inputId}
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={65535}
+          className={`${FIELD_INPUT} w-32 font-mono`}
+          value={text}
+          aria-invalid={problem !== null}
+          onChange={(event) => setText(event.target.value)}
+        />
+        <button
+          type="button"
+          className={BUTTON_OUTLINE_SM}
+          disabled={
+            setPort.isPending ||
+            deploying ||
+            text.trim() === "" ||
+            text.trim() === String(service.port)
+          }
+          onClick={save}
+        >
+          {setPort.isPending ? <Spinner className="spinner-sm" /> : null}
+          {service.port === null ? "Give it a web address" : "Save port"}
+        </button>
+        {service.port !== null ? (
+          <button
+            type="button"
+            className={BUTTON_DANGER_SM}
+            disabled={setPort.isPending || deploying}
+            onClick={() => {
+              setProblem(null);
+              setPort.mutate({ serviceId: service.id, port: null });
+            }}
+          >
+            Turn off
+          </button>
+        ) : null}
+      </div>
+      {problem ? (
+        <p className={FORM_ERROR} role="alert">
+          {problem}
+        </p>
+      ) : null}
+      {setPort.isError ? (
+        <p className={FORM_ERROR} role="alert">
+          {webErrorCopy(setPort.error)}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** A service's web address, its port, and custom domains. */
+function WebAddress({
+  requestId,
+  service,
+  online,
+}: {
+  requestId: string;
+  service: ManagedService;
+  online: boolean;
+}) {
+  const offline = !online || service.status !== "running";
+  return (
+    <section
+      className="flex flex-col gap-2.5 border-t border-line pt-3"
+      aria-label={`Web address of ${service.name}`}
+    >
+      <h5 className={`${FIELD_LABEL} m-0`}>Web address</h5>
+      {service.port !== null ? (
+        <>
+          {service.url ? (
+            <a
+              className={WEB_LINK}
+              href={service.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {service.url}
+            </a>
+          ) : null}
+          <p className={FIELD_HINT}>Port {service.port}</p>
+          {offline ? (
+            <p className="m-0 text-[13px] leading-[1.5] text-pending">
+              This address is offline until the server and this service are
+              running.
+            </p>
+          ) : null}
+        </>
+      ) : null}
+      <PortEditor
+        key={service.port ?? "none"}
+        requestId={requestId}
+        service={service}
+      />
+      {service.port !== null ? (
+        <DomainsSection requestId={requestId} service={service} />
+      ) : null}
+    </section>
+  );
+}
+
 type Panel = "env" | "logs" | null;
 
 /** One service: status, settings, lifecycle buttons, logs. */
@@ -358,6 +794,7 @@ export function ServiceCard({
       <p className="m-0 font-mono text-[12.5px] text-text-3 [overflow-wrap:anywhere]">
         $ {service.start}
       </p>
+      <WebAddress requestId={requestId} service={service} online={online} />
       {service.status === "failed" ? (
         <p className={FORM_ERROR} role="alert">
           {serviceErrorCopy(service.error)}
@@ -516,6 +953,7 @@ const FIELD_NAMES: Record<string, string> = {
   env: "Settings",
   files: "Files",
   templateId: "Template",
+  port: "Web port",
 };
 
 function firstIssue(error: {
@@ -733,10 +1171,18 @@ export function AddServiceForm({
   const [start, setStart] = useState("");
   const [env, setEnv] = useState<EnvRow[]>(NO_ENV);
   const [files, setFiles] = useState<FileRow[]>([{ path: "", content: "" }]);
+  const [port, setPort] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
   const modes = MODES.filter((m) => m.id !== "template" || templates.length > 0);
 
   const submit = () => {
+    const webPort = parsePort(port);
+    if (mode !== "template" && webPort === "invalid") {
+      setProblem(`Web port: ${PORT_PROBLEM}`);
+      return;
+    }
+    const portField =
+      typeof webPort === "number" ? { port: webPort } : {};
     const envKeys = env.map((e) => ({
       key: e.key,
       secret: e.secret,
@@ -759,8 +1205,9 @@ export function AddServiceForm({
               ...common,
               repoUrl: repoUrl.trim(),
               repoRef: repoRef.trim() === "" ? undefined : repoRef.trim(),
+              ...portField,
             }
-          : { kind: "paste", ...common, files };
+          : { kind: "paste", ...common, files, ...portField };
     const parsed = CreateServiceBody.safeParse(candidate);
     if (!parsed.success) {
       setProblem(firstIssue(parsed.error));
@@ -913,6 +1360,23 @@ export function AddServiceForm({
               spellCheck={false}
               autoCapitalize="off"
               onChange={(event) => setStart(event.target.value)}
+            />
+          </Field>
+          <Field
+            id="svc-port"
+            label="Web port (optional)"
+            hint="For web apps: listen on 0.0.0.0 and the port in $PORT."
+          >
+            <input
+              id="svc-port"
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={65535}
+              className={`${FIELD_INPUT} w-32 font-mono`}
+              value={port}
+              aria-invalid={parsePort(port) === "invalid"}
+              onChange={(event) => setPort(event.target.value)}
             />
           </Field>
           <EnvKeysEditor rows={env} onChange={setEnv} />

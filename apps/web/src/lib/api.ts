@@ -22,6 +22,8 @@ import type {
   ServiceAction,
   ServiceListResponse,
   ServiceLogs,
+  VerifyServiceDomainResponse,
+  ServiceDomain,
 } from "@homehost/shared";
 
 /**
@@ -226,6 +228,45 @@ export const api = {
 
   getServiceLogs: (serviceId: string): Promise<ServiceLogs> =>
     request(`/api/services/${encodeURIComponent(serviceId)}/logs`),
+
+  setServicePort: (
+    serviceId: string,
+    port: number | null,
+  ): Promise<ManagedService> =>
+    request(`/api/services/${encodeURIComponent(serviceId)}/port`, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ port }),
+    }),
+
+  addServiceDomain: (
+    serviceId: string,
+    hostname: string,
+  ): Promise<ServiceDomain> =>
+    request(`/api/services/${encodeURIComponent(serviceId)}/domains`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ hostname }),
+    }),
+
+  verifyServiceDomain: (
+    serviceId: string,
+    domainId: string,
+  ): Promise<VerifyServiceDomainResponse> =>
+    request(
+      `/api/services/${encodeURIComponent(serviceId)}/domains/${encodeURIComponent(domainId)}/verify`,
+      { method: "POST" },
+    ),
+
+  deleteServiceDomain: async (
+    serviceId: string,
+    domainId: string,
+  ): Promise<void> => {
+    await request<unknown>(
+      `/api/services/${encodeURIComponent(serviceId)}/domains/${encodeURIComponent(domainId)}`,
+      { method: "DELETE" },
+    );
+  },
 
   deleteService: async (serviceId: string): Promise<void> => {
     await request<unknown>(`/api/services/${encodeURIComponent(serviceId)}`, {

@@ -46,6 +46,12 @@ export function ServiceProposalCard({
         <span className="font-mono">{proposal.spec.name}</span>
       </h3>
       <SpecSummary spec={proposal.spec} />
+      {proposal.spec.kind !== "template" && proposal.spec.port !== undefined ? (
+        <p className="m-0 text-[13px] text-text-2">
+          Web address on port{" "}
+          <span className="font-mono">{proposal.spec.port}</span>
+        </p>
+      ) : null}
       {existing ? (
         <>
           <p className="m-0 text-[13px] text-text-3">
