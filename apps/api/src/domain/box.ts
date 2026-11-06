@@ -29,7 +29,10 @@ export class BoxConflict extends Data.TaggedError("BoxConflict")<{
     | "machine_not_running"
     | "env_missing"
     | "busy"
-    | "not_deployed";
+    | "not_deployed"
+    | "no_port"
+    | "domain_exists"
+    | "domain_limit";
 }> {}
 /** The request is well formed but not acceptable. */
 export class BoxInvalid extends Data.TaggedError("BoxInvalid")<{
@@ -42,6 +45,8 @@ export class NoGameConfig extends Data.TaggedError("NoGameConfig")<{}> {}
 export class GuestFailed extends Data.TaggedError("GuestFailed")<{
   exitCode: number | null;
 }> {}
+/** The public DNS lookup for a domain check failed (not "no such record"). */
+export class DnsUnavailable extends Data.TaggedError("DnsUnavailable")<{}> {}
 
 export type ExecProblem = ExecBusy | ExecFailed | ExecTimeout;
 export type BoxError =
@@ -50,6 +55,7 @@ export type BoxError =
   | BoxInvalid
   | NoGameConfig
   | GuestFailed
+  | DnsUnavailable
   | ExecProblem
   | DbFailure;
 

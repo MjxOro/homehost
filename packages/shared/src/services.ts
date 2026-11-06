@@ -64,6 +64,15 @@ export const SERVICE_PASTE_MAX_BYTES = 64 * 1024;
 export const SERVICE_LOG_LINES = 200;
 /** Wall clock for one deploy (clone, install, start). */
 export const SERVICE_DEPLOY_TIMEOUT_MS = 10 * 60_000;
+/** Custom domains one user may hold across all their services. */
+export const SERVICE_DOMAINS_PER_USER_MAX = 10;
+/**
+ * Ownership proof for a custom domain: a TXT record at
+ * `<SERVICE_DOMAIN_VERIFY_LABEL>.<hostname>` whose value is
+ * `<SERVICE_DOMAIN_VERIFY_PREFIX><token>`.
+ */
+export const SERVICE_DOMAIN_VERIFY_LABEL = "_homehost";
+export const SERVICE_DOMAIN_VERIFY_PREFIX = "homehost-verify=";
 
 /** Shown when pasted code or a command contains something token-shaped. */
 export const SERVICE_SECRET_COPY =
@@ -250,6 +259,11 @@ const Command = z
   .refine((s) => !/[\r\n\0]/.test(s), "one line only")
   .refine((s) => !containsSecret(s), SERVICE_SECRET_COPY);
 
+/**
+ * The port a web app listens on. The panel sets `PORT` to it and the edge
+ * proxies the service's web address to it. Bots have none.
+ */
+const Port = z.number().int().min(1).max(65535);
 export const ServiceEnvKeySchema = z
   .object({
     key: z.string().regex(SERVICE_ENV_KEY_PATTERN, "UPPER_SNAKE_CASE"),
@@ -339,6 +353,7 @@ export const CreateServiceBody = z.discriminatedUnion("kind", [
       install: Command.optional(),
       start: Command,
       env: EnvKeys,
+      port: Port.optional(),
       proposalMessageId: z.string().uuid().optional(),
     })
     .strict(),
@@ -351,6 +366,7 @@ export const CreateServiceBody = z.discriminatedUnion("kind", [
       install: Command.optional(),
       start: Command,
       env: EnvKeys,
+      port: Port.optional(),
       proposalMessageId: z.string().uuid().optional(),
     })
     .strict(),
@@ -391,6 +407,102 @@ export const ServiceActionBody = z
   .object({ action: z.enum(SERVICE_ACTIONS) })
   .strict();
 
+/**
+ * PUT /api/services/:id/port. null turns the web address off. A deployed
+ * service gets the new PORT and restarts if it was running.
+ */
+export const SetServicePortBody = z.object({ port: Port.nullable() }).strict();
+export type SetServicePortInput = z.infer<typeof SetServicePortBody>;
+
+/**
+ * A custom domain as the owner types it, normalized: lowercase ASCII
+ * (internationalized names become punycode), no scheme, path, port or
+ * trailing dot. Null when it is not a public DNS name.
+ */
+export function normalizeDomain(input: string): string | null {
+  const typed = input
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/.*$/, "")
+    .replace(/\.$/, "");
+  // Ports, credentials, IP literals and escapes are not DNS names.
+  if (typed.length === 0 || /[\s:@[\]\\?#%]/.test(typed)) return null;
+  let host: string;
+  try {
+    // Lowercases and turns internationalized labels into punycode.
+    host = new URL(`http://${typed}`).hostname;
+  } catch {
+    return null;
+  }
+  if (host.length > 253) return null;
+  const labels = host.split(".");
+  if (labels.length < 2) return null;
+  if (!labels.every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l)))
+    return null;
+  // A numeric last label is an IPv4 address.
+  const tld = labels[labels.length - 1]!;
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/.test(tld)) return null;
+  return host;
+}
+
+export const AddServiceDomainBody = z
+  .object({
+    hostname: z
+      .string()
+      .max(300)
+      .transform((raw, ctx) => {
+        const host = normalizeDomain(raw);
+        if (host) return host;
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "a domain name such as app.example.com",
+        });
+        return z.NEVER;
+      }),
+  })
+  .strict();
+export type AddServiceDomainInput = z.infer<typeof AddServiceDomainBody>;
+
+export const SERVICE_DOMAIN_STATUSES = ["pending", "active"] as const;
+export type ServiceDomainStatus = (typeof SERVICE_DOMAIN_STATUSES)[number];
+
+/** A DNS record the owner creates at their own DNS provider. */
+export interface ServiceDomainRecord {
+  type: "CNAME" | "TXT";
+  /** Fully qualified record name. */
+  name: string;
+  value: string;
+}
+
+export interface ServiceDomain {
+  id: string;
+  serviceId: string;
+  hostname: string;
+  /** `active` is routed with its own certificate; `pending` is not. */
+  status: ServiceDomainStatus;
+  /** CNAME to the service's web address and the ownership TXT. */
+  records: ServiceDomainRecord[];
+  verifiedAt: string | null;
+  createdAt: string;
+}
+
+/**
+ * What a check found. `routing` is `ok` when every A/AAAA answer for the
+ * domain is an address of the edge, `elsewhere` when some answer is not
+ * (another host, or a proxy such as Cloudflare's orange cloud).
+ */
+export interface ServiceDomainCheck {
+  ownership: "ok" | "missing";
+  routing: "ok" | "missing" | "elsewhere";
+}
+
+/** POST /api/services/:id/domains/:domainId/verify. */
+export interface VerifyServiceDomainResponse {
+  domain: ServiceDomain;
+  check: ServiceDomainCheck;
+}
+
 export interface ManagedServiceEnvKey extends ServiceEnvKey {
   /** A value was delivered to the box. The value itself is never returned. */
   set: boolean;
@@ -417,6 +529,11 @@ export interface ManagedService {
   deployedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  /** The port the app listens on; null for a bot without a web address. */
+  port: number | null;
+  /** `https://<web hostname>` when the service has a port, else null. */
+  url: string | null;
+  domains: ServiceDomain[];
 }
 
 export interface ServiceListResponse {

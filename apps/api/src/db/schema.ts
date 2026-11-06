@@ -567,6 +567,13 @@ export const services = pgTable(
     error: text("error"),
     opExecId: uuid("op_exec_id"),
     deployedAt: timestamp("deployed_at", { withTimezone: true }),
+    // Migration 0023: the app's listen port (null for bots) and its edge
+    // hostname. The services_set_hostname trigger fills the hostname on
+    // insert; the default only makes it optional for inserts here.
+    port: integer("port"),
+    hostname: text("hostname")
+      .notNull()
+      .default(sql`NULL`),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -589,6 +596,41 @@ export const services = pgTable(
     check(
       "services_status_check",
       sql`${t.status} IN ('draft','deploying','running','stopped','failed')`,
+    ),
+  ],
+);
+
+// Migration 0023: custom domains for a service's web address.
+export const serviceDomains = pgTable(
+  "service_domains",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    serviceId: uuid("service_id")
+      .notNull()
+      .references(() => services.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    hostname: text("hostname").notNull(),
+    verifyToken: text("verify_token").notNull(),
+    status: text("status").notNull().default("pending"),
+    verifiedAt: timestamp("verified_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("service_domains_user_hostname_key").on(t.userId, t.hostname),
+    index("service_domains_service_idx").on(t.serviceId),
+    uniqueIndex("service_domains_active_unique")
+      .on(t.hostname)
+      .where(sql`${t.status} = 'active'`),
+    check(
+      "service_domains_status_check",
+      sql`${t.status} IN ('pending','active')`,
     ),
   ],
 );

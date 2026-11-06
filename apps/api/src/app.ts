@@ -91,21 +91,28 @@ import { lookupAddress } from "./domain/ipAssignments.js";
 import { createCookiePolicy, SESSION_MAX_AGE_S } from "./auth/cookies.js";
 import { createExecWaiter, registerAgentAccess } from "./agent-access.js";
 import type { BoxError } from "./domain/box.js";
+import { createDohResolver, type DnsResolver } from "./domain/dns.js";
 import type { DatabaseTag } from "./domain/Database.js";
 import {
+  addServiceDomain,
   createService,
   deleteService,
+  deleteServiceDomain,
   listServices,
   readServiceLogs,
   runServiceAction,
   setServiceEnv,
+  setServicePort,
+  verifyServiceDomain,
 } from "./domain/services.js";
 import { getGameConfig, putGameConfig } from "./domain/game-config.js";
 import {
+  AddServiceDomainBody,
   CreateServiceBody,
   GameConfigBody,
   ServiceActionBody,
   SetServiceEnvBody,
+  SetServicePortBody,
 } from "@homehost/shared";
 import { registerOAuth } from "./auth/oauth.js";
 
@@ -143,6 +150,9 @@ const DecisionBody = z
   })
   .strict();
 const IdParams = z.object({ id: z.string().uuid() }).strict();
+const ServiceDomainParams = z
+  .object({ id: z.string().uuid(), domainId: z.string().uuid() })
+  .strict();
 const IdWildcardParams = z
   .object({ id: z.string().uuid(), "*": z.string() })
   .passthrough();
@@ -232,6 +242,8 @@ export interface BuildAppOptions {
   desktopFetch?: typeof globalThis.fetch;
   /** True once shutdown began: /api/health answers 503 so the edge drains this replica. */
   draining?: () => boolean;
+  /** Public DNS for custom-domain checks; defaults to Cloudflare DoH. */
+  dnsResolver?: DnsResolver;
 }
 
 interface Session {
@@ -378,6 +390,9 @@ function sendServiceError(reply: FastifyReply, e: ServiceHttpError) {
         env_missing: "required variables are not set",
         busy: "a deploy is still in progress",
         not_deployed: "deploy the service first",
+        no_port: "set a port for the service first",
+        domain_exists: "you already added that domain",
+        domain_limit: "you have reached the limit of custom domains",
       };
       return sendErr(reply, 409, copy[e.code], e.code);
     }
@@ -385,6 +400,8 @@ function sendServiceError(reply: FastifyReply, e: ServiceHttpError) {
       return sendErr(reply, 400, e.message, e.code);
     case "GuestFailed":
       return sendErr(reply, 502, "the server could not complete that", "exec_failed");
+    case "DnsUnavailable":
+      return sendErr(reply, 503, "could not look up DNS right now, try again shortly", "dns_unavailable");
     case "ExecBusy":
       return sendErr(reply, 429, "too many operations in flight, try again shortly", "ops_busy");
     case "ExecFailed":
@@ -450,6 +467,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
   // Showcase safety gates always apply, including smoke-injected instances.
   const env = getEnv();
   const baseDomain = opts?.baseDomain ?? env.baseDomain;
+  const dns = opts?.dnsResolver ?? createDohResolver();
   const cookies = createCookiePolicy(opts?.appOrigin ?? env.appOrigin);
   const allowedOrigins = new Set([
     new URL(opts?.appOrigin ?? env.appOrigin).origin,
@@ -863,6 +881,87 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
           body: parsed.data,
         }),
         (service) => service,
+      );
+    },
+  );
+  app.put<{ Params: { id: string } }>(
+    "/api/services/:id/port",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      if (!requireJsonBody(req, reply)) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      const parsed = SetServicePortBody.safeParse(req.body);
+      if (!parsed.success)
+        return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+      return panel(
+        reply,
+        setServicePort(execWaiter, {
+          user: session.user,
+          id: params.data.id,
+          body: parsed.data,
+        }),
+        (service) => service,
+      );
+    },
+  );
+  app.post<{ Params: { id: string } }>(
+    "/api/services/:id/domains",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      if (!requireJsonBody(req, reply)) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      const parsed = AddServiceDomainBody.safeParse(req.body);
+      if (!parsed.success)
+        return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+      return panel(
+        reply,
+        addServiceDomain({
+          user: session.user,
+          id: params.data.id,
+          body: parsed.data,
+          baseDomain,
+        }),
+        (domain) => reply.code(201).send(domain),
+      );
+    },
+  );
+  app.post<{ Params: { id: string; domainId: string } }>(
+    "/api/services/:id/domains/:domainId/verify",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      const params = ServiceDomainParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      return panel(
+        reply,
+        verifyServiceDomain(dns, {
+          user: session.user,
+          id: params.data.id,
+          domainId: params.data.domainId,
+        }),
+        (result) => result,
+      );
+    },
+  );
+  app.delete<{ Params: { id: string; domainId: string } }>(
+    "/api/services/:id/domains/:domainId",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      const params = ServiceDomainParams.safeParse(req.params);
+      if (!params.success) return sendErr(reply, 404, "not found", "not_found");
+      return panel(
+        reply,
+        deleteServiceDomain({
+          user: session.user,
+          id: params.data.id,
+          domainId: params.data.domainId,
+        }),
+        () => reply.code(204).send(),
       );
     },
   );

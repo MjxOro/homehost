@@ -1,7 +1,11 @@
-import { and, asc, eq, isNull, ne, sql } from "drizzle-orm";
+import { randomBytes } from "node:crypto";
+import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { Effect } from "effect";
 import {
   SERVICES_PER_SERVER_MAX,
+  SERVICE_DOMAINS_PER_USER_MAX,
+  SERVICE_DOMAIN_VERIFY_LABEL,
+  SERVICE_DOMAIN_VERIFY_PREFIX,
   SERVICE_DEPLOY_TIMEOUT_MS,
   SERVICE_ENV_KEYS_MAX,
   SERVICE_LOG_LINES,
@@ -9,6 +13,11 @@ import {
   SERVICE_TEMPLATES,
   missingServiceEnv,
   type CreateServiceInput,
+  type AddServiceDomainInput,
+  type ServiceDomain,
+  type ServiceDomainCheck,
+  type SetServicePortInput,
+  type VerifyServiceDomainResponse,
   type ManagedService,
   type PortalUser,
   type ServiceAction,
@@ -38,6 +47,7 @@ import {
   BoxConflict,
   BoxInvalid,
   BoxNotFound,
+  DnsUnavailable,
   boxOf,
   canonicalJson,
   expectExit0,
@@ -48,6 +58,7 @@ import {
   type BoxError,
 } from "./box.js";
 import { GUEST_TOOL_PATH } from "./guest-tool.js";
+import type { DnsResolver } from "./dns.js";
 import type { DbFailure } from "./errors.js";
 
 export type ServiceRow = typeof schema.services.$inferSelect;
@@ -71,7 +82,34 @@ function filesOf(row: ServiceRow): readonly ServiceFile[] {
   return row.files ?? [];
 }
 
-export function toManagedService(row: ServiceRow): ManagedService {
+export type ServiceDomainRow = typeof schema.serviceDomains.$inferSelect;
+
+export function toServiceDomain(
+  row: ServiceDomainRow,
+  serviceHostname: string,
+): ServiceDomain {
+  return {
+    id: row.id,
+    serviceId: row.serviceId,
+    hostname: row.hostname,
+    status: row.status as ServiceDomain["status"],
+    records: [
+      { type: "CNAME", name: row.hostname, value: serviceHostname },
+      {
+        type: "TXT",
+        name: `${SERVICE_DOMAIN_VERIFY_LABEL}.${row.hostname}`,
+        value: `${SERVICE_DOMAIN_VERIFY_PREFIX}${row.verifyToken}`,
+      },
+    ],
+    verifiedAt: row.verifiedAt?.toISOString() ?? null,
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+export function toManagedService(
+  row: ServiceRow,
+  domains: readonly ServiceDomainRow[],
+): ManagedService {
   const missingEnv = missingServiceEnv(row.envKeys, row.envSet);
   return {
     id: row.id,
@@ -92,8 +130,40 @@ export function toManagedService(row: ServiceRow): ManagedService {
     deployedAt: row.deployedAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+    port: row.port,
+    url: row.port === null ? null : `https://${row.hostname}`,
+    domains: domains.map((d) => toServiceDomain(d, row.hostname)),
   };
 }
+
+/** Services with their domains: one query for any number of rows. */
+const managed = (
+  rows: readonly ServiceRow[],
+): Effect.Effect<ManagedService[], DbFailure, DatabaseTag> =>
+  Effect.gen(function* () {
+    if (rows.length === 0) return [];
+    const domains = yield* withDb((db) =>
+      db
+        .select()
+        .from(schema.serviceDomains)
+        .where(
+          inArray(
+            schema.serviceDomains.serviceId,
+            rows.map((r) => r.id),
+          ),
+        )
+        .orderBy(asc(schema.serviceDomains.createdAt), asc(schema.serviceDomains.id)),
+    );
+    return rows.map((row) =>
+      toManagedService(
+        row,
+        domains.filter((d) => d.serviceId === row.id),
+      ),
+    );
+  });
+
+const managedOne = (row: ServiceRow) =>
+  Effect.map(managed([row]), ([service]) => service!);
 
 /** Where a service stands once the deploy exec row it waits for is read. */
 function deployOutcome(
@@ -244,15 +314,15 @@ export const listServices = (input: {
         .orderBy(asc(schema.services.createdAt)),
     );
     const settled = yield* Effect.forEach(rows, reconcileService);
-    return settled.map(toManagedService);
+    return yield* managed(settled);
   });
 
 export const getService = (input: {
   user: PortalUser;
   id: string;
 }): Effect.Effect<ManagedService, BoxNotFound | DbFailure, DatabaseTag> =>
-  Effect.map(loadService(input.user.id, input.id), ({ service }) =>
-    toManagedService(service),
+  Effect.flatMap(loadService(input.user.id, input.id), ({ service }) =>
+    managedOne(service),
   );
 
 /** The fields a service stores, resolved from a template where it names one. */
@@ -263,6 +333,7 @@ function specColumns(body: CreateServiceInput) {
       runtime: t.runtime,
       templateId: body.templateId,
       repoUrl: null,
+      port: null,
       repoRef: null,
       files: null,
       install: t.install,
@@ -273,6 +344,7 @@ function specColumns(body: CreateServiceInput) {
   return {
     runtime: body.runtime,
     templateId: null,
+    port: body.port ?? null,
     repoUrl: body.kind === "git" ? body.repoUrl : null,
     repoRef: body.kind === "git" ? (body.repoRef ?? null) : null,
     files: body.kind === "paste" ? body.files : null,
@@ -347,7 +419,7 @@ export const createService = (input: {
     );
     if (typeof created === "string")
       return yield* new BoxConflict({ code: created });
-    return toManagedService(created);
+    return toManagedService(created, []);
   });
 
 const etcDir = (name: string) => `${SERVICES_DIR}/${name}`;
@@ -361,6 +433,7 @@ const bundleOf = (row: ServiceRow): string =>
     `S repo_ref ${b64(row.repoRef ?? "")}`,
     `S install ${b64(row.install ?? "")}`,
     `S start ${b64(row.startCommand)}`,
+    `S port ${b64(row.port === null ? "" : String(row.port))}`,
     ...filesOf(row).map((f) => `F ${f.path} ${b64(f.content)}`),
   ].join("\n") + "\n";
 
@@ -488,7 +561,7 @@ export const runServiceAction = (
       input.action === "deploy"
         ? yield* deploy(waiter, service, machine)
         : yield* control(waiter, service, machine, input.action);
-    return toManagedService(next);
+    return yield* managedOne(next);
   });
 
 /** `KEY="value"` as systemd's EnvironmentFile reads it. */
@@ -537,7 +610,7 @@ export const setServiceEnv = (
       envKeys,
       envSet: [...envSet],
     });
-    return toManagedService(updated);
+    return yield* managedOne(updated);
   });
 
 export const readServiceLogs = (
@@ -583,5 +656,195 @@ export const deleteService = (
     }
     yield* withDb((db) =>
       db.delete(schema.services).where(eq(schema.services.id, service.id)),
+    );
+  });
+
+/**
+ * Sets or clears the port. A service that was ever deployed gets it on the
+ * box (PORT for the unit) before it is stored; one that never was just
+ * stores it for its first deploy.
+ */
+export const setServicePort = (
+  waiter: ExecSubscriber,
+  input: { user: PortalUser; id: string; body: SetServicePortInput },
+): Effect.Effect<ManagedService, ServiceError, DatabaseTag> =>
+  Effect.gen(function* () {
+    const { service, machine } = yield* loadService(input.user.id, input.id);
+    if (service.status === "deploying")
+      return yield* new BoxConflict({ code: "busy" });
+    const { port } = input.body;
+    if (service.deployedAt) {
+      yield* requireRunning(machine);
+      const box = boxOf(waiter, machine);
+      yield* box.prepare(privateDirs(service.name));
+      yield* box.write(
+        `${etcDir(service.name)}/bundle.incoming`,
+        `S port ${b64(port === null ? "" : String(port))}\n`,
+        0o600,
+      );
+      yield* expectExit0(yield* box.hh(["service-port", service.name]));
+    }
+    return yield* managedOne(yield* update(service.id, { port }));
+  });
+
+/** IPv6 answers compared in canonical form; IPv4 as is. */
+const canonicalIp = (ip: string) => {
+  if (!ip.includes(":")) return ip;
+  try {
+    return new URL(`http://[${ip}]`).hostname;
+  } catch {
+    return ip.toLowerCase();
+  }
+};
+
+const findDomain = (
+  service: ServiceRow,
+  domainId: string,
+): Effect.Effect<ServiceDomainRow, BoxNotFound | DbFailure, DatabaseTag> =>
+  Effect.flatMap(
+    withDb((db) =>
+      db
+        .select()
+        .from(schema.serviceDomains)
+        .where(
+          and(
+            eq(schema.serviceDomains.id, domainId),
+            eq(schema.serviceDomains.serviceId, service.id),
+            eq(schema.serviceDomains.userId, service.userId),
+          ),
+        )
+        .limit(1),
+    ),
+    ([row]) => (row ? Effect.succeed(row) : Effect.fail(new BoxNotFound())),
+  );
+
+export const addServiceDomain = (input: {
+  user: PortalUser;
+  id: string;
+  body: AddServiceDomainInput;
+  baseDomain: string;
+}): Effect.Effect<ServiceDomain, ServiceError, DatabaseTag> =>
+  Effect.gen(function* () {
+    const { service } = yield* loadService(input.user.id, input.id);
+    const hostname = input.body.hostname;
+    const base = input.baseDomain.toLowerCase();
+    if (hostname === base || hostname.endsWith(`.${base}`))
+      return yield* new BoxInvalid({
+        code: "invalid",
+        message: `Names under ${base} are managed for you. Use a domain you own.`,
+      });
+    if (service.port === null) return yield* new BoxConflict({ code: "no_port" });
+    const created = yield* withDb((db) =>
+      db.transaction(async (tx) => {
+        // The user row lock serializes the duplicate and limit checks
+        // against concurrent adds.
+        await tx.execute(
+          sql`SELECT 1 FROM users WHERE id = ${input.user.id} FOR UPDATE`,
+        );
+        const mine = await tx
+          .select({ hostname: schema.serviceDomains.hostname })
+          .from(schema.serviceDomains)
+          .where(eq(schema.serviceDomains.userId, input.user.id));
+        if (mine.some((d) => d.hostname === hostname))
+          return "domain_exists" as const;
+        if (mine.length >= SERVICE_DOMAINS_PER_USER_MAX)
+          return "domain_limit" as const;
+        const [row] = await tx
+          .insert(schema.serviceDomains)
+          .values({
+            serviceId: service.id,
+            userId: input.user.id,
+            hostname,
+            verifyToken: randomBytes(16).toString("hex"),
+          })
+          .returning();
+        return row!;
+      }),
+    );
+    if (typeof created === "string")
+      return yield* new BoxConflict({ code: created });
+    return toServiceDomain(created, service.hostname);
+  });
+
+/**
+ * Checks ownership (the TXT token) and routing (every A/AAAA answer of the
+ * domain is an address of the service's own hostname, i.e. the edge). Both
+ * ok makes the claim active and demotes another user's active claim on the
+ * same hostname; a failed check changes nothing.
+ */
+export const verifyServiceDomain = (
+  dns: DnsResolver,
+  input: { user: PortalUser; id: string; domainId: string },
+): Effect.Effect<VerifyServiceDomainResponse, ServiceError, DatabaseTag> =>
+  Effect.gen(function* () {
+    const { service } = yield* loadService(input.user.id, input.id);
+    const domain = yield* findDomain(service, input.domainId);
+    const found = yield* Effect.tryPromise({
+      try: async () => {
+        const [txt, a, aaaa, edgeA, edgeAaaa] = await Promise.all([
+          dns.lookup(`${SERVICE_DOMAIN_VERIFY_LABEL}.${domain.hostname}`, "TXT"),
+          dns.lookup(domain.hostname, "A"),
+          dns.lookup(domain.hostname, "AAAA"),
+          dns.lookup(service.hostname, "A"),
+          dns.lookup(service.hostname, "AAAA"),
+        ]);
+        return { txt, answers: [...a, ...aaaa], edge: [...edgeA, ...edgeAaaa] };
+      },
+      catch: () => new DnsUnavailable(),
+    });
+    const expected = `${SERVICE_DOMAIN_VERIFY_PREFIX}${domain.verifyToken}`;
+    const edge = new Set(found.edge.map(canonicalIp));
+    const check: ServiceDomainCheck = {
+      ownership: found.txt.includes(expected) ? "ok" : "missing",
+      routing:
+        found.answers.length === 0
+          ? "missing"
+          : found.answers.every((ip) => edge.has(canonicalIp(ip)))
+            ? "ok"
+            : "elsewhere",
+    };
+    if (check.ownership !== "ok" || check.routing !== "ok")
+      return { domain: toServiceDomain(domain, service.hostname), check };
+    const activated = yield* withDb((db) =>
+      db.transaction(async (tx) => {
+        // One claim per hostname becomes active at a time.
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext(${domain.hostname}))`,
+        );
+        const now = new Date();
+        await tx
+          .update(schema.serviceDomains)
+          .set({ status: "pending", verifiedAt: null, updatedAt: now })
+          .where(
+            and(
+              eq(schema.serviceDomains.hostname, domain.hostname),
+              eq(schema.serviceDomains.status, "active"),
+              ne(schema.serviceDomains.userId, domain.userId),
+            ),
+          );
+        const [row] = await tx
+          .update(schema.serviceDomains)
+          .set({ status: "active", verifiedAt: now, updatedAt: now })
+          .where(eq(schema.serviceDomains.id, domain.id))
+          .returning();
+        return row;
+      }),
+    );
+    if (!activated) return yield* new BoxNotFound();
+    return { domain: toServiceDomain(activated, service.hostname), check };
+  });
+
+export const deleteServiceDomain = (input: {
+  user: PortalUser;
+  id: string;
+  domainId: string;
+}): Effect.Effect<void, ServiceError, DatabaseTag> =>
+  Effect.gen(function* () {
+    const { service } = yield* loadService(input.user.id, input.id);
+    const domain = yield* findDomain(service, input.domainId);
+    yield* withDb((db) =>
+      db
+        .delete(schema.serviceDomains)
+        .where(eq(schema.serviceDomains.id, domain.id)),
     );
   });

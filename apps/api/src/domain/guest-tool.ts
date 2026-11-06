@@ -12,7 +12,7 @@ export const GUEST_TOOL = `#!/bin/bash
 # write_file (env.incoming, <config>.homehost-incoming) and are merged here.
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 set -u
-VERSION=1
+VERSION=2
 SVC_ROOT=/opt/homehost/services
 ETC_ROOT=/etc/homehost/services
 NAME_RE='^[a-z][a-z0-9-]{0,30}[a-z0-9]$'
@@ -50,7 +50,7 @@ apply_bundle() {
     case "$kind" in
       S)
         case "$key" in
-          runtime|repo_url|repo_ref|install|start) ;;
+          runtime|repo_url|repo_ref|install|start|port) ;;
           *) echo "hh: bad spec key" >&2; exit 2 ;;
         esac
         if [ -z "\${b64:-}" ]; then rm -f "$ETC/$key"
@@ -100,6 +100,43 @@ wait_stable() {
     fi
   done
   return 0
+}
+
+# The panel's PORT, set after the user's env file so it wins. $ETC/port holds
+# the number (written by apply_bundle); no valid port means no port.env.
+write_port_env() {
+  local p
+  p=$(cat "$ETC/port" 2>/dev/null)
+  if [[ "$p" =~ ^[0-9]{1,5}$ ]]; then
+    printf 'PORT=%s\\n' "$p" > "$ETC/port.env"
+    chmod 600 "$ETC/port.env"
+  else
+    rm -f "$ETC/port.env"
+  fi
+}
+
+write_unit() {
+  cat > "/etc/systemd/system/$UNIT.service" <<UNIT_EOF
+[Unit]
+Description=Homehost service $NAME
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$SVC_USER
+WorkingDirectory=$APP
+EnvironmentFile=-$ETC/env
+EnvironmentFile=-$ETC/port.env
+Environment=HOME=$DIR/home
+ExecStart=/usr/local/lib/homehost/hh service-exec $NAME
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
 }
 
 default_install() {
@@ -166,30 +203,30 @@ cmd_service_deploy() {
   cp "$ETC/start" "$DIR/start" || exit 1
   chmod 644 "$DIR/start"
 
-  cat > "/etc/systemd/system/$UNIT.service" <<UNIT_EOF
-[Unit]
-Description=Homehost service $NAME
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=$SVC_USER
-WorkingDirectory=$APP
-EnvironmentFile=-$ETC/env
-Environment=HOME=$DIR/home
-ExecStart=/usr/local/lib/homehost/hh service-exec $NAME
-Restart=on-failure
-RestartSec=5
-NoNewPrivileges=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-UNIT_EOF
+  write_port_env
+  write_unit
   systemctl daemon-reload || exit 23
   systemctl enable "$UNIT" >/dev/null 2>&1
   systemctl restart "$UNIT" || exit 23
   wait_stable 15 || exit 23
+}
+
+# Applies a new port to a deployed service: bundle.incoming carries only the
+# "S port" line. The unit is rewritten so it lists port.env, then restarted if
+# it was running.
+cmd_service_port() {
+  load_service "\${1:-}"
+  mkdir -p "$ETC"
+  chmod 700 "$ETC"
+  apply_bundle
+  write_port_env
+  if [ -f "/etc/systemd/system/$UNIT.service" ]; then
+    write_unit
+    systemctl daemon-reload || exit 1
+    case "$(systemctl show -p ActiveState --value "$UNIT" 2>/dev/null)" in
+      active|activating) systemctl restart "$UNIT" || exit 1 ;;
+    esac
+  fi
 }
 
 cmd_service_exec() {
@@ -346,6 +383,7 @@ case "$sub" in
   service-deploy) cmd_service_deploy "$@" ;;
   service-exec) cmd_service_exec "$@" ;;
   service-env) cmd_service_env "$@" ;;
+  service-port) cmd_service_port "$@" ;;
   service-ctl) cmd_service_ctl "$@" ;;
   service-state) cmd_service_state "$@" ;;
   service-logs) cmd_service_logs "$@" ;;

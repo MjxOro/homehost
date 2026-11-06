@@ -121,7 +121,7 @@ describe.skipIf(!databaseUrl)("admin user moderation", () => {
 
   afterEach(async () => {
     if (client) {
-      await client`TRUNCATE services, machine_execs, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests, moderation_actions`;
+      await client`TRUNCATE service_domains, services, machine_execs, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests, moderation_actions`;
       if (fixtures.length > 0) {
         await client`DELETE FROM users WHERE id = ANY(${fixtures})`;
         fixtures = [];

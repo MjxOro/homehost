@@ -44,6 +44,9 @@ describe.skipIf(!databaseUrl)("managed services and game settings", () => {
   /** Deploy rows are held so tests decide how they end. */
   const held: string[] = [];
   let answer: (row: Claimed) => { stdout?: string; exitCode?: number };
+  /** Fake public DNS: `TYPE:name` -> answers. */
+  const dns = new Map<string, string[]>();
+  let dnsFail = false;
 
   const defaultAnswer = () => ({ stdout: "" });
   const finishRow = (
@@ -86,7 +89,16 @@ describe.skipIf(!databaseUrl)("managed services and game settings", () => {
       }
       await finishRow(row.id, answer(row));
     });
-    app = buildApp({ db: drizzle(client, { schema }) });
+    app = buildApp({
+      db: drizzle(client, { schema }),
+      baseDomain: "test.example",
+      dnsResolver: {
+        lookup: async (name, type) => {
+          if (dnsFail) throw new Error("resolver down");
+          return dns.get(`${type}:${name}`) ?? [];
+        },
+      },
+    });
     const login = async (personaId: string) => {
       const response = await app.inject({
         method: "POST",
@@ -104,7 +116,9 @@ describe.skipIf(!databaseUrl)("managed services and game settings", () => {
     seen.length = 0;
     held.length = 0;
     await client`UPDATE users SET account_status = 'approved' WHERE id = 'bob'`;
-    await client`TRUNCATE services, machine_execs, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests`;
+    dns.clear();
+    dnsFail = false;
+    await client`TRUNCATE service_domains, services, machine_execs, agent_messages, agent_conversations, provision_jobs, activity_events, server_requests`;
   });
 
   afterAll(async () => {
@@ -467,6 +481,238 @@ describe.skipIf(!databaseUrl)("managed services and game settings", () => {
     expect(
       (await client`SELECT count(*)::int AS n FROM machine_execs WHERE token_id IS NULL AND user_id='bob'`)[0]!.n,
     ).toBe(4);
+  });
+
+  describe("web addresses", () => {
+    async function createWeb(box: string, name = "webapp", cookie = bob, port = 8080) {
+      const res = await call(cookie, "POST", `/api/requests/${box}/services`, {
+        kind: "paste",
+        name,
+        runtime: "node",
+        files: [{ path: "index.js", content: "console.log(1)" }],
+        start: "node index.js",
+        env: [],
+        port,
+      });
+      expect(res.statusCode).toBe(201);
+      return res.json<ManagedService>();
+    }
+    const hostnameOf = async (id: string) =>
+      (await client<{ hostname: string }[]>`SELECT hostname FROM services WHERE id = ${id}`)[0]!
+        .hostname;
+    const addDomain = (id: string, hostname: string, cookie = bob) =>
+      call(cookie, "POST", `/api/services/${id}/domains`, { hostname });
+    const verify = (id: string, domainId: string, cookie = bob) =>
+      call(cookie, "POST", `/api/services/${id}/domains/${domainId}/verify`);
+    const EDGE_V4 = "192.0.2.10";
+    const EDGE_V6 = "2001:db8::10";
+    const setupEdge = async (svcId: string) => {
+      const host = await hostnameOf(svcId);
+      dns.set(`A:${host}`, [EDGE_V4]);
+      dns.set(`AAAA:${host}`, [EDGE_V6]);
+    };
+    const proveOwnership = (domain: { hostname: string; records: { type: string; value: string }[] }) =>
+      dns.set(`TXT:_homehost.${domain.hostname}`, [
+        domain.records.find((r) => r.type === "TXT")!.value,
+      ]);
+
+    test("a port gives the service a url under the box's base domain", async () => {
+      const box = await machine("bob");
+      const web = await createWeb(box);
+      const host = await hostnameOf(web.id);
+      expect(host).toBe(`webapp-${web.id.replaceAll("-", "").slice(0, 8)}.test.example`);
+      expect(web.port).toBe(8080);
+      expect(web.url).toBe(`https://${host}`);
+      expect(web.domains).toEqual([]);
+      const bot = await createTemplate(box);
+      expect(bot.port).toBeNull();
+      expect(bot.url).toBeNull();
+      const bad = await call(bob, "PUT", `/api/services/${bot.id}/port`, { port: 70000 });
+      expect(bad.statusCode).toBe(400);
+      expect((await call(bob, "PUT", "/api/services/not-a-uuid/port", { port: 80 })).statusCode).toBe(404);
+    });
+
+    test("a deployed service gets the port on the box; a never-deployed one only stores it", async () => {
+      const box = await machine("bob");
+      const draft = await createTemplate(box, "draft");
+      const stored = await call(bob, "PUT", `/api/services/${draft.id}/port`, { port: 3000 });
+      expect(stored.statusCode).toBe(200);
+      expect(stored.json<ManagedService>()).toMatchObject({ port: 3000 });
+      expect(seen).toHaveLength(0);
+
+      const svc = await createTemplate(box);
+      await setEnv(svc.id, { DISCORD_TOKEN: "x" });
+      await action(svc.id, "deploy");
+      expect((await call(bob, "PUT", `/api/services/${svc.id}/port`, { port: 3000 })).json()).toMatchObject({
+        code: "busy",
+      });
+      await finishRow(held.at(-1)!, { exitCode: 0 });
+      const settled = (await call(bob, "GET", `/api/requests/${box}/services`)).json<ServiceListResponse>();
+      expect(settled.services.find((s) => s.id === svc.id)!.status).toBe("running");
+
+      seen.length = 0;
+      const res = await call(bob, "PUT", `/api/services/${svc.id}/port`, { port: 3000 });
+      expect(res.statusCode).toBe(200);
+      expect(res.json<ManagedService>()).toMatchObject({ port: 3000 });
+      const bundle = seen.find((r) => r.path?.endsWith("/bundle.incoming"))!;
+      expect(bundle.input!.toString("utf8")).toBe(
+        `S port ${Buffer.from("3000").toString("base64")}\n`,
+      );
+      expect(bundle.file_mode).toBe(0o600);
+      expect(seen.some((r) => r.command?.endsWith("'service-port' 'mybot'"))).toBe(true);
+
+      seen.length = 0;
+      const cleared = await call(bob, "PUT", `/api/services/${svc.id}/port`, { port: null });
+      expect(cleared.json<ManagedService>()).toMatchObject({ port: null, url: null });
+      expect(seen.find((r) => r.path?.endsWith("/bundle.incoming"))!.input!.toString("utf8")).toBe(
+        "S port \n",
+      );
+
+      await client`UPDATE server_requests SET status = 'stopped'`;
+      const off = await call(bob, "PUT", `/api/services/${svc.id}/port`, { port: 3000 });
+      expect(off.statusCode).toBe(409);
+      expect(off.json()).toMatchObject({ code: "machine_not_running" });
+      expect((await call(alice, "PUT", `/api/services/${svc.id}/port`, { port: 1 })).statusCode).toBe(404);
+    });
+
+    test("adding a domain validates the name, the port and the limits", async () => {
+      const box = await machine("bob");
+      const web = await createWeb(box);
+      const bot = await createTemplate(box);
+      for (const hostname of ["not a host", "localhost", "test.example", "x.test.example"]) {
+        const res = await addDomain(web.id, hostname);
+        expect(res.statusCode).toBe(400);
+        expect(res.json()).toMatchObject({ code: "invalid" });
+      }
+      const noPort = await addDomain(bot.id, "bot.example.org");
+      expect(noPort.statusCode).toBe(409);
+      expect(noPort.json()).toMatchObject({ code: "no_port" });
+
+      const added = await addDomain(web.id, "WWW.Example.org");
+      expect(added.statusCode).toBe(201);
+      const domain = added.json<{
+        hostname: string;
+        status: string;
+        verifiedAt: string | null;
+        records: { type: string; name: string; value: string }[];
+      }>();
+      expect(domain).toMatchObject({ hostname: "www.example.org", status: "pending", verifiedAt: null });
+      expect(domain.records[0]).toEqual({
+        type: "CNAME",
+        name: "www.example.org",
+        value: await hostnameOf(web.id),
+      });
+      expect(domain.records[1]).toMatchObject({ type: "TXT", name: "_homehost.www.example.org" });
+      expect(domain.records[1]!.value).toMatch(/^homehost-verify=[0-9a-f]{32}$/);
+      expect((await read(box)).domains.map((d) => d.hostname)).toEqual(["www.example.org"]);
+
+      const dup = await addDomain(web.id, "www.example.org");
+      expect(dup.statusCode).toBe(409);
+      expect(dup.json()).toMatchObject({ code: "domain_exists" });
+      for (let i = 1; i < 10; i++)
+        expect((await addDomain(web.id, `site${i}.example.org`)).statusCode).toBe(201);
+      const over = await addDomain(web.id, "one-too-many.example.org");
+      expect(over.statusCode).toBe(409);
+      expect(over.json()).toMatchObject({ code: "domain_limit" });
+      expect((await addDomain(web.id, "www.example.org", alice)).statusCode).toBe(404);
+    });
+
+    test("verify reports what is missing and only activates when ownership and routing pass", async () => {
+      const box = await machine("bob");
+      const web = await createWeb(box);
+      await setupEdge(web.id);
+      const domain = (await addDomain(web.id, "app.example.org")).json<
+        Parameters<typeof proveOwnership>[0] & { id: string }
+      >();
+
+      const missing = await verify(web.id, domain.id);
+      expect(missing.statusCode).toBe(200);
+      expect(missing.json()).toMatchObject({
+        domain: { status: "pending" },
+        check: { ownership: "missing", routing: "missing" },
+      });
+
+      proveOwnership(domain);
+      dns.set("A:app.example.org", ["198.51.100.7"]);
+      const elsewhere = await verify(web.id, domain.id);
+      expect(elsewhere.json()).toMatchObject({
+        domain: { status: "pending" },
+        check: { ownership: "ok", routing: "elsewhere" },
+      });
+
+      dns.delete("A:app.example.org");
+      dns.set("A:app.example.org", [EDGE_V4]);
+      dns.set("AAAA:app.example.org", ["2001:0db8:0:0:0:0:0:10"]);
+      const ok = await verify(web.id, domain.id);
+      expect(ok.json()).toMatchObject({
+        domain: { status: "active" },
+        check: { ownership: "ok", routing: "ok" },
+      });
+      expect(ok.json().domain.verifiedAt).not.toBeNull();
+
+      // A later failed check leaves the active claim alone.
+      dns.delete("TXT:_homehost.app.example.org");
+      const failed = await verify(web.id, domain.id);
+      expect(failed.json()).toMatchObject({
+        domain: { status: "active" },
+        check: { ownership: "missing" },
+      });
+      expect((await verify(web.id, randomUUID())).statusCode).toBe(404);
+    });
+
+    test("a second owner proving the same hostname takes the active claim", async () => {
+      const bobBox = await machine("bob");
+      const aliceBox = await machine("alice");
+      const bobWeb = await createWeb(bobBox);
+      const aliceWeb = await createWeb(aliceBox, "aliceapp", alice);
+      await setupEdge(bobWeb.id);
+      await setupEdge(aliceWeb.id);
+      const mine = (await addDomain(bobWeb.id, "shared.example.org")).json<
+        Parameters<typeof proveOwnership>[0] & { id: string }
+      >();
+      const theirs = (await addDomain(aliceWeb.id, "shared.example.org", alice)).json<
+        Parameters<typeof proveOwnership>[0] & { id: string }
+      >();
+      dns.set("A:shared.example.org", [EDGE_V4]);
+      dns.set("AAAA:shared.example.org", [EDGE_V6]);
+
+      proveOwnership(mine);
+      expect((await verify(bobWeb.id, mine.id)).json()).toMatchObject({ domain: { status: "active" } });
+      proveOwnership(theirs);
+      expect((await verify(aliceWeb.id, theirs.id, alice)).json()).toMatchObject({
+        domain: { status: "active" },
+      });
+      const rows = await client<{ user_id: string; status: string; verified_at: Date | null }[]>`
+        SELECT user_id, status, verified_at FROM service_domains ORDER BY user_id`;
+      expect(rows.map((r) => [r.user_id, r.status, r.verified_at !== null])).toEqual([
+        ["alice", "active", true],
+        ["bob", "pending", false],
+      ]);
+      expect((await read(bobBox)).domains[0]).toMatchObject({ status: "pending", verifiedAt: null });
+    });
+
+    test("a failing resolver is dns_unavailable and changes nothing", async () => {
+      const box = await machine("bob");
+      const web = await createWeb(box);
+      const domain = (await addDomain(web.id, "down.example.org")).json<{ id: string }>();
+      dnsFail = true;
+      const res = await verify(web.id, domain.id);
+      expect(res.statusCode).toBe(503);
+      expect(res.json()).toMatchObject({ code: "dns_unavailable" });
+      expect((await read(box)).domains[0]!.status).toBe("pending");
+    });
+
+    test("deleting a domain is owner-only and removes it from the service", async () => {
+      const box = await machine("bob");
+      const web = await createWeb(box);
+      const domain = (await addDomain(web.id, "gone.example.org")).json<{ id: string }>();
+      const path = `/api/services/${web.id}/domains/${domain.id}`;
+      expect((await call(alice, "DELETE", path)).statusCode).toBe(404);
+      expect((await call(bob, "DELETE", `/api/services/${web.id}/domains/not-a-uuid`)).statusCode).toBe(404);
+      expect((await call(bob, "DELETE", path)).statusCode).toBe(204);
+      expect((await read(box)).domains).toEqual([]);
+      expect((await call(bob, "DELETE", path)).statusCode).toBe(404);
+    });
   });
 
   describe("game settings", () => {

@@ -125,6 +125,7 @@ const servicesByRequest = async (db: Database, requestIds: string[]) => {
       status: r.status,
       error: r.error,
       missingEnv: missingServiceEnv(r.envKeys, r.envSet),
+      url: r.port ? `https://${r.hostname}` : null,
     });
     out.set(r.requestId, list);
   }
@@ -373,7 +374,7 @@ const TOOL_DEFS = [
   {
     name: "propose_service",
     description:
-      `Preview a bot or app to run on one of the user's ready servers and show a card for the user to add it. This does not create or run anything. spec is {kind:'template',name,templateId} | {kind:'git',name,runtime,repoUrl,repoRef?,install?,start,env:[{key,secret,required,description}]} | {kind:'paste',name,runtime,files:[{path,content}],install?,start,env}. templateId is one of: ${Object.entries(
+      `Preview a bot or app to run on one of the user's ready servers and show a card for the user to add it. This does not create or run anything. spec is {kind:'template',name,templateId} | {kind:'git',name,runtime,repoUrl,repoRef?,install?,start,env:[{key,secret,required,description}],port?} | {kind:'paste',name,runtime,files:[{path,content}],install?,start,env,port?}. port (1-65535) is optional for git and paste: set it for a web app, which must listen on 0.0.0.0:$PORT (the panel sets PORT) and then gets a public https address; leave it out for a bot. templateId is one of: ${Object.entries(
         SERVICE_TEMPLATES,
       )
         .map(([id, t]) => `${id} (${t.label}, runtime ${t.runtime})`)
