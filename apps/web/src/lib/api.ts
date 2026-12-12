@@ -1,5 +1,6 @@
 import type {
   AccessTokenListResponse,
+  AdminSshSessionsResponse,
   AgentConversation,
   AgentConversationSummary,
   ApprovalResponse,
@@ -7,6 +8,7 @@ import type {
   CreatedAccessToken,
   CreateAccessTokenInput,
   CreateRequestInput,
+  CreateSshGatewayBanInput,
   CredentialsResponse,
   DashboardResponse,
   DesktopSessionResponse,
@@ -22,9 +24,22 @@ import type {
   ServiceAction,
   ServiceListResponse,
   ServiceLogs,
+  SshGatewayBan,
+  SshGatewayBansResponse,
+  SshGatewaySessionsResponse,
+  SshGatewayStatsResponse,
+  SshPasswordResponse,
   VerifyServiceDomainResponse,
   ServiceDomain,
 } from "@homehost/shared";
+
+export interface AdminSshSessionsParams {
+  requestId?: string;
+  userId?: string;
+  ip?: string;
+  before?: string;
+  limit?: number;
+}
 
 /**
  * Error surfaced by every API call. `status` is the HTTP status, or 0 when the
@@ -175,6 +190,51 @@ export const api = {
 
   getCredentials: (id: string): Promise<CredentialsResponse> =>
     request(`/api/requests/${encodeURIComponent(id)}/credentials`),
+
+  resetSshPassword: (id: string): Promise<SshPasswordResponse> =>
+    request(`/api/requests/${encodeURIComponent(id)}/ssh-password`, {
+      method: "POST",
+    }),
+
+  getRequestSshSessions: (id: string): Promise<SshGatewaySessionsResponse> =>
+    request(`/api/requests/${encodeURIComponent(id)}/ssh-sessions`),
+
+  listAdminSshBans: (
+    state: "active" | "all" = "active",
+  ): Promise<SshGatewayBansResponse> =>
+    request(`/api/admin/ssh/bans?state=${encodeURIComponent(state)}`),
+
+  createAdminSshBan: (
+    input: CreateSshGatewayBanInput,
+  ): Promise<SshGatewayBan> =>
+    request("/api/admin/ssh/bans", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify(input),
+    }),
+
+  liftAdminSshBan: (id: string): Promise<SshGatewayBan> =>
+    request(`/api/admin/ssh/bans/${encodeURIComponent(id)}/lift`, {
+      method: "POST",
+    }),
+
+  listAdminSshSessions: (
+    params?: AdminSshSessionsParams,
+  ): Promise<AdminSshSessionsResponse> => {
+    const search = new URLSearchParams();
+    if (params?.requestId) search.set("requestId", params.requestId);
+    if (params?.userId) search.set("userId", params.userId);
+    if (params?.ip) search.set("ip", params.ip);
+    if (params?.before) search.set("before", params.before);
+    if (params?.limit !== undefined) search.set("limit", String(params.limit));
+    const query = search.toString();
+    return request(
+      query ? `/api/admin/ssh/sessions?${query}` : "/api/admin/ssh/sessions",
+    );
+  },
+
+  getAdminSshStats: (hours = 24): Promise<SshGatewayStatsResponse> =>
+    request(`/api/admin/ssh/stats?hours=${encodeURIComponent(String(hours))}`),
 
   getDesktopSession: (id: string): Promise<DesktopSessionResponse> =>
     request(`/api/requests/${encodeURIComponent(id)}/desktop`),

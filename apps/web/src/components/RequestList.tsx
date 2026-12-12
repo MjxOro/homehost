@@ -1,11 +1,13 @@
 import { Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ServerRequest, StreamTier } from "@homehost/shared";
 import { estimateDownlinkMbps, recommendStreamProfile } from "@homehost/shared";
 import {
   useCredentials,
   usePlans,
+  useRequestSshSessions,
+  useResetSshPassword,
   useStartInstance,
   useStopInstance,
   queryKeys,
@@ -17,8 +19,10 @@ import {
   formatMemory,
   formatRelative,
 } from "../lib/format";
+import { authMethodLabel, sessionOutcomeMeta } from "../lib/ssh-gateway";
 import { CancelDialog } from "./CancelDialog";
 import {
+  BUTTON_DANGER_SM,
   BUTTON_GHOST_SM,
   BUTTON_OUTLINE_SM,
   Chip,
@@ -105,15 +109,26 @@ function IpBadge({ value }: { value: string }) {
  * focus lands on the wrapper so the label, secret, and one-time note are all
  * announced together.
  */
-function PasswordReveal({ password }: { password: string }) {
+function PasswordReveal({
+  password,
+  label = "One-time password",
+  note = "Now cleared server-side — it will not be shown again.",
+  onDismiss,
+}: {
+  password: string;
+  label?: string;
+  note?: string;
+  onDismiss?: () => void;
+}) {
   const [copied, setCopied] = useState(false);
   const revealedRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    setCopied(false);
     revealedRef.current?.focus();
-  }, []);
+  }, [password]);
   return (
-    <div ref={revealedRef} tabIndex={-1} className="mt-2.5">
-      <span className={LABEL_CHIP}>One-time password</span>
+    <div ref={revealedRef} tabIndex={-1} className="animate-fade-in mt-2.5">
+      <span className={LABEL_CHIP}>{label}</span>
       <div className="mt-1 flex flex-wrap items-center gap-2">
         <code className={`${CODE_BADGE} min-w-0 break-all`}>{password}</code>
         <button
@@ -134,11 +149,113 @@ function PasswordReveal({ password }: { password: string }) {
         >
           {copied ? <CheckIcon /> : <CopyIcon />}
         </button>
+        {onDismiss ? (
+          <button
+            type="button"
+            className={BUTTON_GHOST_SM}
+            onClick={onDismiss}
+          >
+            Hide
+          </button>
+        ) : null}
       </div>
 
-      <p className="mt-1 text-[13px] leading-[1.55] text-text-2">
-        Now cleared server-side — it will not be shown again.
-      </p>
+      <p className="mt-1 text-[13px] leading-[1.55] text-text-2">{note}</p>
+    </div>
+  );
+}
+
+/**
+ * Collapsible per-box gateway sign-in log. Stays collapsed by default and
+ * queries `/api/requests/:id/ssh-sessions` only once opened.
+ */
+function RecentSignIns({ requestId }: { requestId: string }) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const sessionsQuery = useRequestSshSessions(requestId, open);
+  const sessions = sessionsQuery.data?.sessions ?? [];
+
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        className={`${BUTTON_GHOST_SM} -ml-3`}
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.8}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          className={`size-4 shrink-0 transition-transform duration-(--duration-fast) ease-out-quint motion-reduce:transition-none ${open ? "rotate-90" : ""}`}
+        >
+          <path d="m9 6 6 6-6 6" />
+        </svg>
+        Recent sign-ins
+      </button>
+      {open ? (
+        <div
+          id={panelId}
+          className="animate-fade-in mt-1.5 rounded-control border border-line bg-ink-2 p-3"
+        >
+          {sessionsQuery.isPending ? (
+            <p className="m-0 flex min-h-11 items-center gap-2 text-[13px] text-text-2">
+              <Spinner className="spinner-sm" /> Loading sign-ins…
+            </p>
+          ) : sessionsQuery.isError ? (
+            <div className="flex flex-col items-start gap-2">
+              <p className={FORM_ERROR} role="alert">
+                {sessionsQuery.error instanceof Error
+                  ? sessionsQuery.error.message
+                  : "Could not load recent sign-ins."}
+              </p>
+              <button
+                type="button"
+                className={BUTTON_OUTLINE_SM}
+                onClick={() => void sessionsQuery.refetch()}
+              >
+                Try again
+              </button>
+            </div>
+          ) : sessions.length === 0 ? (
+            <p className="m-0 text-[13px] text-text-3">
+              No gateway sign-ins recorded yet.
+            </p>
+          ) : (
+            <ul className="m-0 flex list-none flex-col divide-y divide-line p-0">
+              {sessions.map((entry) => {
+                const outcome = sessionOutcomeMeta(entry.outcome);
+                return (
+                  <li
+                    key={entry.id}
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1.5 py-2 first:pt-0 last:pb-0 text-[13px]"
+                  >
+                    <time
+                      className="whitespace-nowrap text-text-2"
+                      dateTime={entry.startedAt}
+                      title={formatDateTime(entry.startedAt)}
+                    >
+                      {formatRelative(entry.startedAt)}
+                    </time>
+                    <code className={`${CODE_BADGE} break-all`}>
+                      {entry.clientIp}
+                    </code>
+                    <span className="text-text-2">
+                      {authMethodLabel(entry.authMethod)}
+                    </span>
+                    <span className={outcome.className}>{outcome.label}</span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -292,9 +409,9 @@ function DesktopAccess({ request }: { request: ServerRequest }) {
 }
 
 /**
- * Root access for a provisioned box, top to bottom: the bare
- * `ssh root@<subdomain>` command when running, then the key status note,
- * then the one-time password flow.
+ * Root access for a provisioned box, top to bottom: gateway (or direct IPv6)
+ * SSH command when running, key status note, one-time password / password reset
+ * flow, and collapsible recent sign-ins.
  */
 export function SshAccess({
   request,
@@ -304,14 +421,37 @@ export function SshAccess({
   request: ServerRequest;
   onAnnounce: (message: string) => void;
   /**
-   * False hides the one-time password control: reading it clears the secret
-   * server-side, so previews on other people's rows would burn their read.
+   * False hides password reveal and reset controls: reading or rotating clears
+   * the secret server-side, so previews on other people's rows must not touch it.
    */
   allowPassword?: boolean;
 }) {
   const credentials = useCredentials();
-  const [password, setPassword] = useState<string | null>(null);
+  const resetSshPassword = useResetSshPassword();
+  const [revealed, setRevealed] = useState<{
+    value: string;
+    source: "initial" | "reset";
+  } | null>(null);
   const [consumed, setConsumed] = useState(false);
+  const [confirmingReset, setConfirmingReset] = useState(false);
+  const resetTriggerRef = useRef<HTMLButtonElement>(null);
+  const resetHeadingId = useId();
+  const credentialsResetRef = useRef(credentials.reset);
+  credentialsResetRef.current = credentials.reset;
+  const resetMutationRef = useRef(resetSshPassword.reset);
+  resetMutationRef.current = resetSshPassword.reset;
+
+  // Drop any revealed secret if the row switches identity or unmounts so the
+  // secret never lingers in local or mutation state.
+  useEffect(() => {
+    setRevealed(null);
+    setConfirmingReset(false);
+    return () => {
+      credentialsResetRef.current();
+      resetMutationRef.current();
+    };
+  }, [request.id]);
+
   if (
     request.status !== "provisioning" &&
     request.status !== "running" &&
@@ -319,6 +459,18 @@ export function SshAccess({
   ) {
     return null;
   }
+
+  const readyForPasswordOps =
+    allowPassword &&
+    (request.status === "running" || request.status === "stopped");
+  const gateway = request.sshGateway;
+
+  const dismissPassword = () => {
+    setRevealed(null);
+    credentials.reset();
+    resetSshPassword.reset();
+  };
+
   return (
     <>
       {request.status === "provisioning" ? (
@@ -329,10 +481,30 @@ export function SshAccess({
       {request.status === "running" ? (
         <div className="mt-2.5 flex flex-col items-start gap-1 [&>span]:mt-0">
           <span className={LABEL_CHIP}>SSH</span>
-          <CopyCode
-            value={`ssh root@${request.subdomain}`}
-            name="SSH command"
-          />
+          {gateway ? (
+            <>
+              <CopyCode
+                value={`ssh ${gateway.user}@${gateway.host}`}
+                name="SSH command"
+              />
+              <p className="m-0 text-[13px] leading-[1.55] text-text-2">
+                Works from any network, with the SSH password or your key.
+              </p>
+              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[13px] leading-[1.55] text-text-3">
+                <span>Direct over IPv6 (keys only):</span>
+                <CopyCode
+                  value={`ssh root@${request.subdomain}`}
+                  name="direct IPv6 SSH command"
+                  className=""
+                />
+              </div>
+            </>
+          ) : (
+            <CopyCode
+              value={`ssh root@${request.subdomain}`}
+              name="SSH command"
+            />
+          )}
         </div>
       ) : null}
       {request.hasSshKey ? (
@@ -340,40 +512,81 @@ export function SshAccess({
           SSH key attached — root login by key.
         </p>
       ) : null}
-      {!request.hasSshKey && allowPassword ? (
-        password !== null ? (
-          <PasswordReveal password={password} />
-        ) : request.status === "provisioning" ? (
-          <p className="mt-2.5 text-[13px] leading-[1.55] text-text-2">
-            Root password appears here once provisioning finishes.
-          </p>
-        ) : (
-          <span className="mt-2.5 inline-flex flex-wrap items-center gap-2">
+      {!request.hasSshKey && allowPassword && request.status === "provisioning" ? (
+        <p className="mt-2.5 text-[13px] leading-[1.55] text-text-2">
+          Root password appears here once provisioning finishes.
+        </p>
+      ) : null}
+      {readyForPasswordOps ? (
+        <>
+          {revealed !== null ? (
+            <PasswordReveal
+              password={revealed.value}
+              label={
+                revealed.source === "reset"
+                  ? "New SSH password"
+                  : "One-time password"
+              }
+              note={
+                revealed.source === "reset"
+                  ? "Shown once — save it now. The previous SSH password no longer works."
+                  : "Now cleared server-side — it will not be shown again."
+              }
+              onDismiss={dismissPassword}
+            />
+          ) : null}
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            {!request.hasSshKey && revealed === null ? (
+              <button
+                type="button"
+                className={`${BUTTON_GHOST_SM} -ml-3`}
+                disabled={credentials.isPending || resetSshPassword.isPending}
+                onClick={() => {
+                  credentials.mutate(request.id, {
+                    onSuccess: (data) => {
+                      credentials.reset();
+                      if (data.password) {
+                        setRevealed({
+                          value: data.password,
+                          source: "initial",
+                        });
+                        onAnnounce(
+                          `One-time password for “${request.name}” shown. It will not be shown again.`,
+                        );
+                      } else {
+                        setConsumed(true);
+                        onAnnounce(
+                          `No password on file for “${request.name}” — already shown or never generated.`,
+                        );
+                      }
+                    },
+                  });
+                }}
+              >
+                Show one-time password
+              </button>
+            ) : null}
             <button
+              ref={resetTriggerRef}
               type="button"
-              className={`${BUTTON_GHOST_SM} -ml-3`}
-              disabled={credentials.isPending}
+              className={
+                !request.hasSshKey && revealed === null
+                  ? BUTTON_GHOST_SM
+                  : `${BUTTON_GHOST_SM} -ml-3`
+              }
+              disabled={
+                confirmingReset ||
+                resetSshPassword.isPending ||
+                credentials.isPending
+              }
               onClick={() => {
-                credentials.mutate(request.id, {
-                  onSuccess: (data) => {
-                    if (data.password) {
-                      setPassword(data.password);
-                      onAnnounce(
-                        `One-time password for “${request.name}” shown. It will not be shown again.`,
-                      );
-                    } else {
-                      setConsumed(true);
-                      onAnnounce(
-                        `No password on file for “${request.name}” — already shown or never generated.`,
-                      );
-                    }
-                  },
-                });
+                resetSshPassword.reset();
+                setConfirmingReset(true);
               }}
             >
-              Show one-time password
+              Reset SSH password
             </button>
-            {consumed ? (
+            {consumed && revealed === null ? (
               <span className="text-[13px] text-text-3">
                 No password on file — already shown or never generated.
               </span>
@@ -383,8 +596,72 @@ export function SshAccess({
                 Could not load the password.
               </span>
             ) : null}
-          </span>
-        )
+          </div>
+          {confirmingReset ? (
+            <div
+              role="region"
+              aria-labelledby={resetHeadingId}
+              className="animate-fade-in mt-2.5 flex max-w-[520px] flex-col gap-2.5 rounded-control border border-line-strong bg-ink-2 p-3"
+            >
+              <p
+                id={resetHeadingId}
+                className="m-0 text-[13.5px] leading-[1.5] text-text-1"
+              >
+                Replace the SSH password for “{request.name}”? The current
+                password stops working right away, and the new one is shown
+                once.
+              </p>
+              {resetSshPassword.isError ? (
+                <p className={FORM_ERROR} role="alert">
+                  {resetSshPassword.error instanceof Error
+                    ? resetSshPassword.error.message
+                    : "Could not reset the SSH password."}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={BUTTON_OUTLINE_SM}
+                  disabled={resetSshPassword.isPending}
+                  onClick={() => {
+                    setConfirmingReset(false);
+                    resetSshPassword.reset();
+                    resetTriggerRef.current?.focus();
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className={BUTTON_DANGER_SM}
+                  disabled={resetSshPassword.isPending}
+                  onClick={() => {
+                    resetSshPassword.mutate(request.id, {
+                      onSuccess: (data) => {
+                        const nextPassword = data.password;
+                        resetSshPassword.reset();
+                        setConfirmingReset(false);
+                        setConsumed(true);
+                        setRevealed({ value: nextPassword, source: "reset" });
+                        onAnnounce(
+                          `New SSH password for “${request.name}” shown. It will not be shown again.`,
+                        );
+                      },
+                    });
+                  }}
+                >
+                  {resetSshPassword.isPending ? (
+                    <Spinner className="spinner-sm" />
+                  ) : null}
+                  Confirm reset
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+      {request.status === "running" || request.status === "stopped" ? (
+        <RecentSignIns requestId={request.id} />
       ) : null}
     </>
   );

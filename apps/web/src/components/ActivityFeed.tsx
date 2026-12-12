@@ -7,6 +7,7 @@ import { recipeLabel, setupErrorCopy } from "../lib/concierge";
 import {
   CheckCircleIcon,
   ClockIcon,
+  LockIcon,
   PlusIcon,
   Spinner,
   TrashIcon,
@@ -60,6 +61,11 @@ const ACTION_META: Record<
     icon: XCircleIcon,
     className: "text-bad",
     label: "setup failed on",
+  },
+  ssh_password_reset: {
+    icon: LockIcon,
+    className: "text-accent",
+    label: "reset the SSH password on",
   },
 };
 
@@ -200,7 +206,12 @@ export function ActivityFeed({ events }: { events: ActivityEvent[] }) {
           const meta =
             (superseded.has(event.id)
               ? SUPERSEDED_META[event.action]
-              : undefined) ?? ACTION_META[event.action];
+              : undefined) ??
+            ACTION_META[event.action] ?? {
+              icon: ClockIcon,
+              className: "text-text-3",
+              label: event.action,
+            };
           const detail = detailText(event);
           const Icon = meta.icon;
           return (

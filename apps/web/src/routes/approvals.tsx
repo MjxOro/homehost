@@ -15,6 +15,7 @@ import {
 import { CheckIcon, Spinner, XIcon } from "../components/icons";
 import { SignInGate } from "../components/SignInGate";
 import { SshAccess } from "../components/RequestList";
+import { SshGatewayPanel } from "../components/admin/SshGatewayPanel";
 import {
   BUTTON_DANGER_SM,
   BUTTON_OUTLINE_SM,
@@ -409,6 +410,7 @@ export function ApprovalsPage() {
         </div>
       </div>
       <ApprovalsQueue key={session.user.id} user={session.user} />
+      <SshGatewayPanel key={`ssh-${session.user.id}`} user={session.user} />
     </div>
   );
 }

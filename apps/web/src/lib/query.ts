@@ -9,6 +9,7 @@ import type {
   AgentConversation,
   CreateAccessTokenInput,
   CreateServiceInput,
+  CreateSshGatewayBanInput,
   GameConfigInput,
   ManagedService,
   ServiceAction,
@@ -18,7 +19,7 @@ import type {
   ServerRequest,
   SessionResponse,
 } from "@homehost/shared";
-import { api, ApiError } from "./api";
+import { api, ApiError, type AdminSshSessionsParams } from "./api";
 
 export const queryKeys = {
   session: ["session"] as const,
@@ -33,6 +34,10 @@ export const queryKeys = {
   services: ["services"] as const,
   serviceLogs: ["service-logs"] as const,
   gameConfig: ["game-config"] as const,
+  sshSessions: ["ssh-sessions"] as const,
+  adminSshBans: ["admin-ssh-bans"] as const,
+  adminSshSessions: ["admin-ssh-sessions"] as const,
+  adminSshStats: ["admin-ssh-stats"] as const,
 };
 
 /** Transport-level failure (fetch threw). HTTP 4xx/5xx are NOT network errors. */
@@ -64,6 +69,10 @@ async function clearTenantData(queryClient: QueryClient) {
     queryClient.cancelQueries({ queryKey: queryKeys.approvals }),
     queryClient.cancelQueries({ queryKey: queryKeys.conversations }),
     queryClient.cancelQueries({ queryKey: queryKeys.conversation }),
+    queryClient.cancelQueries({ queryKey: queryKeys.sshSessions }),
+    queryClient.cancelQueries({ queryKey: queryKeys.adminSshBans }),
+    queryClient.cancelQueries({ queryKey: queryKeys.adminSshSessions }),
+    queryClient.cancelQueries({ queryKey: queryKeys.adminSshStats }),
   ]);
   queryClient.removeQueries({ queryKey: queryKeys.dashboard });
   queryClient.removeQueries({ queryKey: queryKeys.approvals });
@@ -73,6 +82,10 @@ async function clearTenantData(queryClient: QueryClient) {
   queryClient.removeQueries({ queryKey: queryKeys.services });
   queryClient.removeQueries({ queryKey: queryKeys.serviceLogs });
   queryClient.removeQueries({ queryKey: queryKeys.gameConfig });
+  queryClient.removeQueries({ queryKey: queryKeys.sshSessions });
+  queryClient.removeQueries({ queryKey: queryKeys.adminSshBans });
+  queryClient.removeQueries({ queryKey: queryKeys.adminSshSessions });
+  queryClient.removeQueries({ queryKey: queryKeys.adminSshStats });
 }
 
 export function useSession() {
@@ -317,6 +330,99 @@ export function useRetryProvision() {
 export function useCredentials() {
   return useMutation({
     mutationFn: (id: string) => api.getCredentials(id),
+  });
+}
+
+/**
+ * Mints a new SSH gateway password. Deliberately a bare mutation: the new
+ * password is shown once in local component state and must never be cached in
+ * query data longer than the reveal.
+ */
+export function useResetSshPassword() {
+  return useMutation({
+    mutationFn: (id: string) => api.resetSshPassword(id),
+  });
+}
+
+/** Recent gateway sign-ins for one box; fetched on demand when expanded. */
+export function useRequestSshSessions(requestId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: [...queryKeys.sshSessions, requestId],
+    queryFn: () => api.getRequestSshSessions(requestId),
+    enabled: enabled && requestId.length > 0,
+    staleTime: 10_000,
+  });
+}
+
+/** Operator-only SSH gateway bans list. */
+export function useAdminSshBans(
+  user: PortalUser | null | undefined,
+  state: "active" | "all" = "active",
+) {
+  const isOperator = user?.role === "operator";
+  return useQuery({
+    queryKey: [...queryKeys.adminSshBans, user?.id ?? "none", state],
+    queryFn: () => api.listAdminSshBans(state),
+    enabled: isOperator,
+    refetchInterval: isOperator ? 30_000 : false,
+  });
+}
+
+export function useCreateAdminSshBan() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: CreateSshGatewayBanInput) =>
+      api.createAdminSshBan(input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminSshBans });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminSshStats });
+    },
+  });
+}
+
+export function useLiftAdminSshBan() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.liftAdminSshBan(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.adminSshBans });
+    },
+  });
+}
+
+/** Operator-only SSH gateway sessions log with optional filters. */
+export function useAdminSshSessions(
+  user: PortalUser | null | undefined,
+  params: AdminSshSessionsParams = {},
+) {
+  const isOperator = user?.role === "operator";
+  return useQuery({
+    queryKey: [
+      ...queryKeys.adminSshSessions,
+      user?.id ?? "none",
+      params.requestId ?? "",
+      params.userId ?? "",
+      params.ip ?? "",
+      params.before ?? "",
+      params.limit ?? 50,
+    ],
+    queryFn: () => api.listAdminSshSessions(params),
+    enabled: isOperator,
+    refetchInterval: isOperator ? 30_000 : false,
+  });
+}
+
+/** Operator-only SSH gateway hourly stats summary. */
+export function useAdminSshStats(
+  user: PortalUser | null | undefined,
+  hours = 24,
+) {
+  const isOperator = user?.role === "operator";
+  return useQuery({
+    queryKey: [...queryKeys.adminSshStats, user?.id ?? "none", hours],
+    queryFn: () => api.getAdminSshStats(hours),
+    enabled: isOperator,
+    refetchInterval: isOperator ? 30_000 : false,
   });
 }
 
