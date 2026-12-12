@@ -74,7 +74,18 @@ export interface ApiEnv {
    * draining, so the edge stops routing here first. 0 (dev) closes at once.
    */
   shutdownDrainMs: number;
+  /**
+   * Public hostname of the homehost SSH gateway (prod:
+   * ssh.homehost.risktozero.sh). Null hides the gateway command, e.g. in dev
+   * where no gateway serves this database.
+   */
+  sshGatewayHost: string | null;
 }
+
+// Lowercase DNS name with at least two labels; it is shown verbatim in an
+// `ssh user@host` command, so nothing else may pass.
+const HOSTNAME =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 function httpOrigin(raw: string, name: string): string {
   let url: URL;
@@ -152,7 +163,13 @@ export function getEnv(): ApiEnv {
     shutdownDrainMs > 60_000
   )
     throw new Error("SHUTDOWN_DRAIN_MS must be an integer from 0 to 60000");
+  const sshGatewayHost = process.env.SSH_GATEWAY_HOST || null;
+  if (sshGatewayHost !== null && !HOSTNAME.test(sshGatewayHost))
+    throw new Error(
+      `SSH_GATEWAY_HOST must be a lowercase DNS name, got ${sshGatewayHost}`,
+    );
   return {
+    sshGatewayHost,
     buildSha: process.env.BUILD_SHA || null,
     shutdownDrainMs,
     desktopTicketSecret: desktopTicketSecret ?? devDesktopTicketSecret,

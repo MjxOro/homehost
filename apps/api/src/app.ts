@@ -32,9 +32,16 @@ import type {
   DashboardResponse,
   DemoPersona,
   DesktopSessionResponse,
+  AdminSshSessionsResponse,
   PortalUser,
   ServerRequest,
   SessionResponse,
+  SshGatewayBan,
+  SshGatewayBansResponse,
+  SshGatewaySession,
+  SshGatewaySessionsResponse,
+  SshGatewayStatsResponse,
+  SshPasswordResponse,
   StoredRecipeId,
   TechnicalLevel,
 } from "@homehost/shared";
@@ -87,6 +94,21 @@ import {
   validateServerSetup,
 } from "./domain/request-validation.js";
 import { lookupAddress } from "./domain/ipAssignments.js";
+import {
+  createSshBan,
+  isBannableCidr,
+  liftSshBan,
+  listRequestSshSessions,
+  listSshBans,
+  listSshSessions,
+  resetSshPassword,
+  sshGatewayOf,
+  sshStatsByHour,
+  type BanNotFound,
+  type SessionCursor,
+  type SshBanRow,
+  type SshSessionRow,
+} from "./domain/ssh-gateway.js";
 
 import { createCookiePolicy, SESSION_MAX_AGE_S } from "./auth/cookies.js";
 import { createExecWaiter, registerAgentAccess } from "./agent-access.js";
@@ -213,6 +235,133 @@ const IpLookupQuery = z
 // UUID fixtures) — not necessarily UUID-shaped, so IdParams must not apply here.
 const UserIdParams = z.object({ id: z.string().min(1).max(128) }).strict();
 
+const SSH_SESSIONS_PAGE_DEFAULT = 50;
+const SSH_SESSIONS_PAGE_MAX = 200;
+
+const AdminSshSessionsQuery = z
+  .object({
+    requestId: z.string().uuid().optional(),
+    userId: z.string().min(1).max(128).optional(),
+    ip: z
+      .string()
+      .trim()
+      .max(64)
+      .refine(isBannableCidr, "must be an IP address or CIDR")
+      .optional(),
+    before: z.string().min(1).max(200).optional(),
+    limit: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(SSH_SESSIONS_PAGE_MAX)
+      .default(SSH_SESSIONS_PAGE_DEFAULT),
+  })
+  .strict();
+const AdminSshBansQuery = z
+  .object({ state: z.enum(["active", "all"]).default("active") })
+  .strict();
+const SshBanReason = z.string().trim().min(1).max(200);
+const SshBanMinutes = z.number().int().min(1).max(43_200);
+const CreateSshBanBody = z.discriminatedUnion("scope", [
+  z
+    .object({
+      scope: z.literal("ip"),
+      cidr: z
+        .string()
+        .trim()
+        .max(64)
+        .refine(isBannableCidr, "must be an IP address or CIDR"),
+      minutes: SshBanMinutes,
+      reason: SshBanReason,
+    })
+    .strict(),
+  z
+    .object({
+      scope: z.literal("password"),
+      requestId: z.string().uuid(),
+      minutes: SshBanMinutes,
+      reason: SshBanReason,
+    })
+    .strict(),
+]);
+// Ban ids are identity bigints handled as JS numbers; anything past
+// MAX_SAFE_INTEGER would be rounded to a different id, so it is refused.
+const SshBanIdParams = z
+  .object({
+    id: z
+      .string()
+      .regex(/^[1-9][0-9]{0,15}$/, "invalid ban id")
+      .transform(Number)
+      .refine(Number.isSafeInteger, "invalid ban id"),
+  })
+  .strict();
+const AdminSshStatsQuery = z
+  .object({ hours: z.coerce.number().int().min(1).max(168).default(24) })
+  .strict();
+
+// Opaque keyset cursor for gateway sessions: base64url("<iso µs>|<uuid>").
+// The timestamp keeps microseconds; a millisecond cursor would skip rows.
+const SESSION_CURSOR_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+const UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function decodeSessionCursor(raw: string): SessionCursor | null {
+  const decoded = Buffer.from(raw, "base64url").toString("utf8");
+  const sep = decoded.indexOf("|");
+  if (sep < 0) return null;
+  const startedAt = decoded.slice(0, sep);
+  const id = decoded.slice(sep + 1);
+  if (!SESSION_CURSOR_AT.test(startedAt) || !UUID.test(id)) return null;
+  // Date rolls impossible dates over (02-31 -> 03-03) where Postgres rejects
+  // them, and Postgres has no year 0: only a calendar-exact round trip passes.
+  const parsed = new Date(startedAt);
+  if (
+    startedAt.startsWith("0000") ||
+    Number.isNaN(parsed.getTime()) ||
+    parsed.toISOString() !== `${startedAt.slice(0, 23)}Z`
+  )
+    return null;
+  return { startedAt, id };
+}
+
+function toSshGatewaySession(r: SshSessionRow): SshGatewaySession {
+  return {
+    id: r.id,
+    startedAt: r.startedAt.toISOString(),
+    authedAt: r.authedAt ? r.authedAt.toISOString() : null,
+    endedAt: r.endedAt ? r.endedAt.toISOString() : null,
+    clientIp: r.clientIp,
+    clientPort: r.clientPort,
+    target: r.target,
+    requestId: r.requestId,
+    userId: r.userId,
+    authMethod: r.authMethod as SshGatewaySession["authMethod"],
+    keyFingerprint: r.keyFingerprint,
+    outcome: r.outcome as SshGatewaySession["outcome"],
+    authFailures: r.authFailures,
+    bytesIn: r.bytesIn,
+    bytesOut: r.bytesOut,
+  };
+}
+
+function toSshGatewayBan(r: SshBanRow): SshGatewayBan {
+  return {
+    id: String(r.id),
+    scope: r.scope as SshGatewayBan["scope"],
+    cidr: r.cidr,
+    requestId: r.requestId,
+    reason: r.reason,
+    failures: r.failures,
+    strike: r.strike,
+    createdBy: r.createdBy,
+    createdAt: r.createdAt.toISOString(),
+    expiresAt: r.expiresAt.toISOString(),
+    liftedAt: r.liftedAt ? r.liftedAt.toISOString() : null,
+    liftedBy: r.liftedBy,
+    active: r.active,
+  };
+}
+
 // Opaque keyset cursor for the audit feed: base64url("<iso>|<id>"), the same
 // shape as /api/activity cursors.
 function decodeAuditCursor(cursor: string): AuditCursor | null {
@@ -244,6 +393,8 @@ export interface BuildAppOptions {
   draining?: () => boolean;
   /** Public DNS for custom-domain checks; defaults to Cloudflare DoH. */
   dnsResolver?: DnsResolver;
+  /** SSH gateway hostname shown in ServerRequest.sshGateway; defaults from env. */
+  sshGatewayHost?: string | null;
 }
 
 interface Session {
@@ -297,7 +448,10 @@ function sendDomainError(reply: FastifyReply, e: DomainError) {
 
 type RequestRow = typeof schema.serverRequests.$inferSelect;
 type EventRow = typeof schema.activityEvents.$inferSelect;
-function toServerRequest(r: RequestRow): ServerRequest {
+function toServerRequest(
+  r: RequestRow,
+  sshGatewayHost: string | null,
+): ServerRequest {
   const plan = PLANS.find((p) => p.id === r.planId);
   return {
     id: r.id,
@@ -327,6 +481,7 @@ function toServerRequest(r: RequestRow): ServerRequest {
     setupError: r.setupError,
     gameAddress: gameAddressOf(r),
     buildMs: r.buildMs,
+    sshGateway: sshGatewayOf(r, sshGatewayHost),
   };
 }
 
@@ -361,6 +516,12 @@ function sendConciergeError(
       "suggestion service failed",
       "concierge_upstream",
     );
+  return sendDomainError(reply, e);
+}
+
+function sendSshBanError(reply: FastifyReply, e: BanNotFound | DomainError) {
+  if (e._tag === "BanNotFound")
+    return sendErr(reply, 404, "ban not found", "not_found");
   return sendDomainError(reply, e);
 }
 
@@ -467,6 +628,12 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
   // Showcase safety gates always apply, including smoke-injected instances.
   const env = getEnv();
   const baseDomain = opts?.baseDomain ?? env.baseDomain;
+  const sshGatewayHost =
+    opts?.sshGatewayHost !== undefined
+      ? opts.sshGatewayHost
+      : env.sshGatewayHost;
+  const serializeRequest = (r: RequestRow) =>
+    toServerRequest(r, sshGatewayHost);
   const dns = opts?.dnsResolver ?? createDohResolver();
   const cookies = createCookiePolicy(opts?.appOrigin ?? env.appOrigin);
   const allowedOrigins = new Set([
@@ -1203,7 +1370,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
           session.user,
           params.data.id,
           parsed.data.text,
-          { ...agentChat, waiter: execWaiter },
+          { ...agentChat, waiter: execWaiter, sshGatewayHost },
         ),
       );
     },
@@ -1467,7 +1634,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       quota: { ...TIER_QUOTAS[session.user.tier] },
       usage,
       gpu: { used: gpuHeld?.n ?? 0, limit: GPU_SERVER_LIMIT },
-      requests: requests.map(toServerRequest),
+      requests: requests.map(serializeRequest),
       activity: events.map(toActivityEvent),
     } satisfies DashboardResponse;
   });
@@ -1562,7 +1729,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
     );
     return Either.match(created, {
       onLeft: (e) => sendDomainError(reply, e),
-      onRight: (row) => reply.code(201).send(toServerRequest(row)),
+      onRight: (row) => reply.code(201).send(serializeRequest(row)),
     });
   });
 
@@ -1640,7 +1807,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
         desc(schema.serverRequests.createdAt),
         desc(schema.serverRequests.id),
       );
-    return { requests: rows.map(toServerRequest) };
+    return { requests: rows.map(serializeRequest) };
   });
 
   app.get("/api/instances", async (req, reply) => {
@@ -1665,7 +1832,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
         desc(schema.serverRequests.createdAt),
         desc(schema.serverRequests.id),
       );
-    return { requests: rows.map(toServerRequest) };
+    return { requests: rows.map(serializeRequest) };
   });
 
   app.post<{ Params: { id: string } }>(
@@ -1698,7 +1865,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       );
       return Either.match(decided, {
         onLeft: (e) => sendDomainError(reply, e),
-        onRight: (row) => toServerRequest(row),
+        onRight: (row) => serializeRequest(row),
       });
     },
   );
@@ -1716,7 +1883,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       );
       return Either.match(stopped, {
         onLeft: (e) => sendDomainError(reply, e),
-        onRight: (row) => toServerRequest(row),
+        onRight: (row) => serializeRequest(row),
       });
     },
   );
@@ -1736,7 +1903,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       );
       return Either.match(started, {
         onLeft: (e) => sendDomainError(reply, e),
-        onRight: (row) => toServerRequest(row),
+        onRight: (row) => serializeRequest(row),
       });
     },
   );
@@ -1758,7 +1925,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       );
       return Either.match(retried, {
         onLeft: (e) => sendDomainError(reply, e),
-        onRight: (row) => toServerRequest(row),
+        onRight: (row) => serializeRequest(row),
       });
     },
   );
@@ -1777,14 +1944,16 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       );
       return Either.match(retried, {
         onLeft: (e) => sendDomainError(reply, e),
-        onRight: (row) => toServerRequest(row),
+        onRight: (row) => serializeRequest(row),
       });
     },
   );
 
-  // Credentials flow: the instance one-time password for root SSH (read once,
-  // then cleared). Desktop VNC uses its own persistent desktop_password via
-  // the DesktopSession gate + sandboxed proxy below — never this endpoint.
+  // Credentials flow: the box's SSH password, minted by the worker and shown
+  // once (then cleared). It signs in through the SSH gateway, which holds its
+  // hash; the box itself accepts keys only. Desktop VNC uses its own
+  // persistent desktop_password via the DesktopSession gate + sandboxed proxy
+  // below — never this endpoint.
   app.get<{ Params: { id: string } }>(
     "/api/requests/:id/credentials",
     async (req, reply) => {
@@ -1805,6 +1974,177 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       });
     },
   );
+
+  // Owner mints a new SSH password for the gateway, shown once; only its
+  // hash is kept. Operators get no cross-tenant credential.
+  app.post<{ Params: { id: string } }>(
+    "/api/requests/:id/ssh-password",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success)
+        return sendErr(reply, 400, zodMessage(params.error.issues), "invalid");
+      const reset = await runtime.runPromise(
+        Effect.either(
+          resetSshPassword({ id: params.data.id, user: session.user }),
+        ),
+      );
+      return Either.match(reset, {
+        onLeft: (e) => sendDomainError(reply, e),
+        onRight: ({ password }) => {
+          reply.header("Cache-Control", "no-store");
+          return { password } satisfies SshPasswordResponse;
+        },
+      });
+    },
+  );
+
+  app.get<{ Params: { id: string } }>(
+    "/api/requests/:id/ssh-sessions",
+    async (req, reply) => {
+      const session = await resolveSession(req);
+      if (!session)
+        return sendErr(reply, 401, "session required", "unauthorized");
+      const params = IdParams.safeParse(req.params);
+      if (!params.success)
+        return sendErr(reply, 400, zodMessage(params.error.issues), "invalid");
+      const sessions = await runtime.runPromise(
+        Effect.either(
+          listRequestSshSessions({ id: params.data.id, user: session.user }),
+        ),
+      );
+      return Either.match(sessions, {
+        onLeft: (e) => sendDomainError(reply, e),
+        onRight: (rows) =>
+          ({
+            sessions: rows.map(toSshGatewaySession),
+          }) satisfies SshGatewaySessionsResponse,
+      });
+    },
+  );
+
+  app.get("/api/admin/ssh/sessions", async (req, reply) => {
+    const operator = await requireOperator(req, reply);
+    if (!operator) return;
+    const parsed = AdminSshSessionsQuery.safeParse(req.query);
+    if (!parsed.success)
+      return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+    let before: SessionCursor | undefined;
+    if (parsed.data.before !== undefined) {
+      const decoded = decodeSessionCursor(parsed.data.before);
+      if (!decoded) return sendErr(reply, 400, "invalid cursor", "invalid");
+      before = decoded;
+    }
+    const page = await runtime.runPromise(
+      Effect.either(
+        listSshSessions({
+          requestId: parsed.data.requestId,
+          userId: parsed.data.userId,
+          ip: parsed.data.ip,
+          before,
+          limit: parsed.data.limit,
+        }),
+      ),
+    );
+    return Either.match(page, {
+      onLeft: (e) => sendDomainError(reply, e),
+      onRight: (p) =>
+        ({
+          sessions: p.sessions.map(toSshGatewaySession),
+          nextBefore: p.nextBefore
+            ? Buffer.from(
+                `${p.nextBefore.startedAt}|${p.nextBefore.id}`,
+                "utf8",
+              ).toString("base64url")
+            : null,
+        }) satisfies AdminSshSessionsResponse,
+    });
+  });
+
+  app.get("/api/admin/ssh/bans", async (req, reply) => {
+    const operator = await requireOperator(req, reply);
+    if (!operator) return;
+    const parsed = AdminSshBansQuery.safeParse(req.query);
+    if (!parsed.success)
+      return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+    const bans = await runtime.runPromise(
+      Effect.either(listSshBans(parsed.data.state)),
+    );
+    return Either.match(bans, {
+      onLeft: (e) => sendDomainError(reply, e),
+      onRight: (rows) =>
+        ({ bans: rows.map(toSshGatewayBan) }) satisfies SshGatewayBansResponse,
+    });
+  });
+
+  app.post("/api/admin/ssh/bans", async (req, reply) => {
+    const operator = await requireOperator(req, reply);
+    if (!operator) return;
+    if (!requireJsonBody(req, reply)) return;
+    const parsed = CreateSshBanBody.safeParse(req.body);
+    if (!parsed.success)
+      return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+    const body = parsed.data;
+    const created = await runtime.runPromise(
+      Effect.either(
+        createSshBan({
+          target:
+            body.scope === "ip"
+              ? { scope: "ip", cidr: body.cidr }
+              : { scope: "password", requestId: body.requestId },
+          minutes: body.minutes,
+          reason: body.reason,
+          operatorId: operator.user.id,
+        }),
+      ),
+    );
+    return Either.match(created, {
+      onLeft: (e) => sendDomainError(reply, e),
+      onRight: (row) => reply.code(201).send(toSshGatewayBan(row)),
+    });
+  });
+
+  app.post<{ Params: { id: string } }>(
+    "/api/admin/ssh/bans/:id/lift",
+    async (req, reply) => {
+      const operator = await requireOperator(req, reply);
+      if (!operator) return;
+      const params = SshBanIdParams.safeParse(req.params);
+      if (!params.success)
+        return sendErr(reply, 400, zodMessage(params.error.issues), "invalid");
+      const lifted = await runtime.runPromise(
+        Effect.either(
+          liftSshBan({
+            id: params.data.id,
+            operatorId: operator.user.id,
+          }),
+        ),
+      );
+      return Either.match(lifted, {
+        onLeft: (e) => sendSshBanError(reply, e),
+        onRight: (row) => toSshGatewayBan(row),
+      });
+    },
+  );
+
+  app.get("/api/admin/ssh/stats", async (req, reply) => {
+    const operator = await requireOperator(req, reply);
+    if (!operator) return;
+    const parsed = AdminSshStatsQuery.safeParse(req.query);
+    if (!parsed.success)
+      return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+    const stats = await runtime.runPromise(
+      Effect.either(sshStatsByHour(parsed.data.hours)),
+    );
+    return Either.match(stats, {
+      onLeft: (e) => sendDomainError(reply, e),
+      onRight: (rows) =>
+        ({
+          stats: rows.map((r) => ({ ...r, hour: r.hour.toISOString() })),
+        }) satisfies SshGatewayStatsResponse,
+    });
+  });
 
   // The authenticated panel mints a bounded bearer capability. Guest content
   // is sandboxed to an opaque origin; panel cookies never authorize its proxy.

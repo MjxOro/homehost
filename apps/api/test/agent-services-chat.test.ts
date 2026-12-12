@@ -149,14 +149,19 @@ describe.skipIf(!databaseUrl)("agent chat service and settings tools", () => {
       RETURNING id`;
     return row!.id;
   }
-  function appFor(t: ReturnType<typeof transport>) {
+  function appFor(t: ReturnType<typeof transport>, sshGatewayHost?: string) {
     const config: AgentChatConfig = {
       apiKey: randomUUID(),
       dailyCap: 40,
       now: () => new Date(),
       fetch: t.fetch,
     };
-    const app = buildApp({ db, agentChat: config, concierge: null });
+    const app = buildApp({
+      db,
+      agentChat: config,
+      concierge: null,
+      sshGatewayHost: sshGatewayHost ?? null,
+    });
     apps.push(app);
     return app;
   }
@@ -343,6 +348,37 @@ describe.skipIf(!databaseUrl)("agent chat service and settings tools", () => {
       servers: { services: unknown[] }[];
     };
     expect(list.servers[0]!.services).toHaveLength(1);
+  });
+
+  test("login commands use the SSH gateway only for enrolled boxes", async () => {
+    const user = await identity();
+    const enrolled = await box(user.id, "node");
+    const pending = await box(user.id, "node");
+    await client`UPDATE server_requests
+      SET ssh_host_keys = ${`ssh-ed25519 ${randomBytes(32).toString("base64")}`},
+          ssh_gateway_key = ${`SHA256:${randomBytes(32).toString("base64url")}`}
+      WHERE id = ${enrolled}`;
+    const t = transport([
+      completion({ name: "list_my_servers", args: {} }),
+      completion(),
+    ]);
+    const conversation = await turn(
+      appFor(t, "ssh.test.example"),
+      user.cookie,
+    );
+    const list = toolMessage(conversation, "list_my_servers").toolResult as {
+      servers: { requestId: string; address: string; loginCommand: string }[];
+    };
+    const server = (id: string) =>
+      list.servers.find((s) => s.requestId === id)!;
+    // Test subdomains carry no 32-hex id, so the handle is the whole label.
+    const label = (id: string) => server(id).address.split(".")[0];
+    expect(server(enrolled).loginCommand).toBe(
+      `ssh ${label(enrolled)}@ssh.test.example`,
+    );
+    expect(server(pending).loginCommand).toBe(
+      `ssh root@${server(pending).address}`,
+    );
   });
 
   test("read_game_config hides secrets; propose_config_change validates and never applies", async () => {

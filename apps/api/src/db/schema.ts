@@ -2,6 +2,7 @@ import {
   bigint,
   boolean,
   char,
+  cidr,
   check,
   customType,
   index,
@@ -9,6 +10,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  smallint,
   text,
   timestamp,
   uniqueIndex,
@@ -90,7 +92,8 @@ export const serverRequests = pgTable(
     desktopPort: integer("desktop_port"),
     // Persistent KasmVNC secret: the ONLY desktop credential. The panel never
     // sees it (proxy injects Basic auth from this column). Survives refresh;
-    // never cleared on read (unlike instance_password, the one-read root OTP).
+    // never cleared on read (unlike instance_password, the one-read SSH
+    // password, which signs in through the SSH gateway, never on the box).
     desktopPassword: text("desktop_password"),
     // Setup recipe (migration 0015): NULL recipe = plain Ubuntu, and then
     // setup_status is 'none'. eula_accepted_at records the owner's license
@@ -103,6 +106,13 @@ export const serverRequests = pgTable(
     // Migration 0018: latest provision request -> box ready, in ms. Written
     // by the worker; null until built.
     buildMs: integer("build_ms"),
+    // Migration 0024 (SSH gateway): sha256 hex of the box's SSH password,
+    // checked by the gateway only; the box's own host keys ("type base64"
+    // lines) and the fingerprint of the gateway key installed on it, both
+    // written by the worker. The gateway routes only boxes with both.
+    sshPasswordHash: text("ssh_password_hash"),
+    sshHostKeys: text("ssh_host_keys"),
+    sshGatewayKey: text("ssh_gateway_key"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -111,6 +121,10 @@ export const serverRequests = pgTable(
       .notNull(),
   },
   (t) => [
+    check(
+      "server_requests_ssh_password_hash_check",
+      sql`${t.sshPasswordHash} IS NULL OR ${t.sshPasswordHash} ~ '^[0-9a-f]{64}$'`,
+    ),
     check(
       "server_requests_status_check",
       sql`${t.status} IN ('pending_approval','approved','provisioning','running','stopped','rejected','deleted')`,
@@ -161,7 +175,7 @@ export const activityEvents = pgTable(
   (t) => [
     check(
       "activity_events_action_check",
-      sql`${t.action} IN ('requested','approved','rejected','deleted','provisioning','running','stopped','provision_failed','setup_started','setup_done','setup_failed')`,
+      sql`${t.action} IN ('requested','approved','rejected','deleted','provisioning','running','stopped','provision_failed','setup_started','setup_done','setup_failed','ssh_password_reset')`,
     ),
     index("activity_events_request_id_idx").on(t.requestId),
     index("activity_events_created_at_idx").on(t.createdAt),
@@ -631,6 +645,149 @@ export const serviceDomains = pgTable(
     check(
       "service_domains_status_check",
       sql`${t.status} IN ('pending','active')`,
+    ),
+  ],
+);
+
+// Migration 0024: SSH gateway connection log, written only by the gateway.
+// Metadata only. No FKs: rows outlive deleted boxes and users.
+export const sshGatewaySessions = pgTable(
+  "ssh_gateway_sessions",
+  {
+    id: uuid("id").primaryKey(),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+    authedAt: timestamp("authed_at", { withTimezone: true }),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    clientIp: inet("client_ip").notNull(),
+    clientPort: integer("client_port").notNull(),
+    target: text("target").notNull(),
+    requestId: uuid("request_id"),
+    userId: text("user_id"),
+    authMethod: text("auth_method"),
+    keyFingerprint: text("key_fingerprint"),
+    outcome: text("outcome").notNull(),
+    authFailures: smallint("auth_failures").notNull().default(0),
+    bytesIn: bigint("bytes_in", { mode: "number" }).notNull().default(0),
+    bytesOut: bigint("bytes_out", { mode: "number" }).notNull().default(0),
+    clientVersion: text("client_version"),
+  },
+  (t) => [
+    check(
+      "ssh_gateway_sessions_client_port_check",
+      sql`${t.clientPort} BETWEEN 0 AND 65535`,
+    ),
+    check(
+      "ssh_gateway_sessions_target_check",
+      sql`length(${t.target}) BETWEEN 1 AND 64`,
+    ),
+    check(
+      "ssh_gateway_sessions_auth_method_check",
+      sql`${t.authMethod} IS NULL OR ${t.authMethod} IN ('publickey','password')`,
+    ),
+    check(
+      "ssh_gateway_sessions_key_fingerprint_check",
+      sql`${t.keyFingerprint} IS NULL OR length(${t.keyFingerprint}) <= 128`,
+    ),
+    check(
+      "ssh_gateway_sessions_outcome_check",
+      sql`${t.outcome} IN ('open','closed','interrupted','auth_failed','rate_limited','policy_denied','upstream_failed')`,
+    ),
+    check(
+      "ssh_gateway_sessions_auth_failures_check",
+      sql`${t.authFailures} >= 0`,
+    ),
+    check("ssh_gateway_sessions_bytes_in_check", sql`${t.bytesIn} >= 0`),
+    check("ssh_gateway_sessions_bytes_out_check", sql`${t.bytesOut} >= 0`),
+    check(
+      "ssh_gateway_sessions_client_version_check",
+      sql`${t.clientVersion} IS NULL OR length(${t.clientVersion}) <= 128`,
+    ),
+    index("ssh_gateway_sessions_started_brin").using("brin", t.startedAt),
+    index("ssh_gateway_sessions_request_idx")
+      .on(t.requestId, t.startedAt.desc())
+      .where(sql`${t.requestId} IS NOT NULL`),
+    index("ssh_gateway_sessions_user_idx")
+      .on(t.userId, t.startedAt.desc())
+      .where(sql`${t.userId} IS NOT NULL`),
+    index("ssh_gateway_sessions_ip_idx").on(t.clientIp, t.startedAt.desc()),
+    index("ssh_gateway_sessions_open_idx")
+      .on(t.startedAt)
+      .where(sql`${t.outcome} = 'open'`),
+  ],
+);
+
+// Migration 0024: gateway bans. scope 'ip' closes connections from cidr
+// before the handshake; scope 'password' locks password sign-in to one box.
+// created_by is 'gateway' or the operator's users.id.
+export const sshGatewayBans = pgTable(
+  "ssh_gateway_bans",
+  {
+    id: bigint("id", { mode: "number" })
+      .primaryKey()
+      .generatedAlwaysAsIdentity(),
+    scope: text("scope").notNull(),
+    cidr: cidr("cidr"),
+    requestId: uuid("request_id"),
+    reason: text("reason").notNull(),
+    failures: integer("failures").notNull().default(0),
+    strike: smallint("strike").notNull().default(1),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    liftedAt: timestamp("lifted_at", { withTimezone: true }),
+    liftedBy: text("lifted_by"),
+  },
+  (t) => [
+    check("ssh_gateway_bans_scope_check", sql`${t.scope} IN ('ip','password')`),
+    check(
+      "ssh_gateway_bans_reason_check",
+      sql`length(${t.reason}) BETWEEN 1 AND 200`,
+    ),
+    check("ssh_gateway_bans_failures_check", sql`${t.failures} >= 0`),
+    check("ssh_gateway_bans_strike_check", sql`${t.strike} >= 1`),
+    check(
+      "ssh_gateway_bans_check",
+      sql`(${t.scope} = 'ip') = (${t.cidr} IS NOT NULL)`,
+    ),
+    check(
+      "ssh_gateway_bans_check1",
+      sql`(${t.scope} = 'password') = (${t.requestId} IS NOT NULL)`,
+    ),
+    check("ssh_gateway_bans_check2", sql`${t.expiresAt} > ${t.createdAt}`),
+    index("ssh_gateway_bans_active_idx")
+      .on(t.expiresAt)
+      .where(sql`${t.liftedAt} IS NULL`),
+    index("ssh_gateway_bans_cidr_idx")
+      .using("gist", t.cidr.op("inet_ops"))
+      .where(sql`${t.cidr} IS NOT NULL`),
+  ],
+);
+
+// Migration 0024: per-minute gateway counters, including scanner traffic
+// that never named a real target.
+export const sshGatewayStats = pgTable(
+  "ssh_gateway_stats",
+  {
+    minute: timestamp("minute", { withTimezone: true }).primaryKey(),
+    connections: integer("connections").notNull().default(0),
+    rejectedBanned: integer("rejected_banned").notNull().default(0),
+    rejectedBusy: integer("rejected_busy").notNull().default(0),
+    handshakeFailed: integer("handshake_failed").notNull().default(0),
+    unknownTarget: integer("unknown_target").notNull().default(0),
+    authFailed: integer("auth_failed").notNull().default(0),
+    rateLimited: integer("rate_limited").notNull().default(0),
+    policyDenied: integer("policy_denied").notNull().default(0),
+    upstreamFailed: integer("upstream_failed").notNull().default(0),
+    sessionsOpened: integer("sessions_opened").notNull().default(0),
+    bansCreated: integer("bans_created").notNull().default(0),
+    droppedEvents: integer("dropped_events").notNull().default(0),
+  },
+  (t) => [
+    check(
+      "ssh_gateway_stats_minute_check",
+      sql`date_trunc('minute', ${t.minute}) = ${t.minute}`,
     ),
   ],
 );

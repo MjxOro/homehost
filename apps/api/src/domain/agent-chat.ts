@@ -32,6 +32,7 @@ import {
   type ConciergeConfig,
   type Usage,
 } from "./concierge.js";
+import { sshGatewayOf } from "./ssh-gateway.js";
 import { finishAgentRun, startAgentRunInTx } from "./ledger.js";
 import {
   appendMessages,
@@ -58,6 +59,8 @@ export const AgentTurnBody = z
 export interface AgentChatConfig extends ConciergeConfig {
   /** Lets read_game_config reach a box; without it that tool is unavailable. */
   waiter?: ExecSubscriber;
+  /** SSH gateway hostname; with it, enrolled boxes get the gateway login. */
+  sshGatewayHost?: string | null;
 }
 export class AgentProblem extends Error {
   constructor(
@@ -87,28 +90,40 @@ function messageView(row: StoredMessage): AgentMessage {
     createdAt: row.createdAt.toISOString(),
   };
 }
-const publicServer = (row: {
-  id: string;
-  name: string;
-  planId: string;
-  status: string;
-  recipeId: string | null;
-  setupStatus: string;
-  setupStep: string | null;
-  setupError: string | null;
-  subdomain: string;
-}) => ({
-  requestId: row.id,
-  name: row.name,
-  planId: row.planId,
-  status: row.status,
-  recipeId: row.recipeId,
-  setupStatus: row.setupStatus,
-  setupStep: row.setupStep,
-  setupError: row.setupError,
-  address: row.subdomain,
-  loginCommand: `ssh root@${row.subdomain}`,
-});
+const publicServer = (
+  row: {
+    id: string;
+    name: string;
+    planId: string;
+    status: string;
+    recipeId: string | null;
+    setupStatus: string;
+    setupStep: string | null;
+    setupError: string | null;
+    subdomain: string;
+    sshHostKeys: string | null;
+    sshGatewayKey: string | null;
+  },
+  sshGatewayHost: string | null,
+) => {
+  // The gateway works from any network with the password or a key; direct
+  // IPv6 login takes keys only, so it is the fallback.
+  const gateway = sshGatewayOf(row, sshGatewayHost);
+  return {
+    requestId: row.id,
+    name: row.name,
+    planId: row.planId,
+    status: row.status,
+    recipeId: row.recipeId,
+    setupStatus: row.setupStatus,
+    setupStep: row.setupStep,
+    setupError: row.setupError,
+    address: row.subdomain,
+    loginCommand: gateway
+      ? `ssh ${gateway.user}@${gateway.host}`
+      : `ssh root@${row.subdomain}`,
+  };
+};
 const servicesByRequest = async (db: Database, requestIds: string[]) => {
   const out = new Map<string, unknown[]>();
   if (requestIds.length === 0) return out;
@@ -141,6 +156,8 @@ const serverColumns = {
   setupStep: schema.serverRequests.setupStep,
   setupError: schema.serverRequests.setupError,
   subdomain: schema.serverRequests.subdomain,
+  sshHostKeys: schema.serverRequests.sshHostKeys,
+  sshGatewayKey: schema.serverRequests.sshGatewayKey,
 };
 
 export async function createConversation(
@@ -448,7 +465,8 @@ async function executeTool(
   name: string,
   args: unknown,
   ctx: CallContext,
-  waiter?: ExecSubscriber,
+  waiter: ExecSubscriber | undefined,
+  sshGatewayHost: string | null,
 ): Promise<AgentToolResult> {
   if (containsSecret(JSON.stringify(args)))
     return { ok: false, message: SECRET_GUARD_COPY };
@@ -543,7 +561,7 @@ async function executeTool(
       ? {
           ok: true,
           server: {
-            ...publicServer(rows[0]),
+            ...publicServer(rows[0], sshGatewayHost),
             services: svc.get(rows[0].id) ?? [],
           },
         }
@@ -574,7 +592,7 @@ async function executeTool(
     return {
       ok: true,
       servers: rows.map((r) => ({
-        ...publicServer(r),
+        ...publicServer(r, sshGatewayHost),
         services: svc.get(r.id) ?? [],
       })),
     };
@@ -942,6 +960,7 @@ export async function agentTurn(
             args,
             ctx,
             config.waiter,
+            config.sshGatewayHost ?? null,
           );
         } catch {
           result = {
