@@ -1,9 +1,11 @@
-# Networking (v6-only boxes, Traefik panel edge)
+# Networking (v6 boxes, SSH gateway, Traefik panel edge)
 
 Every box gets a stable IPv6 address inside the routed /64 (`IPV6_PREFIX`)
 and its own AAAA record, published at provision and removed at teardown.
-Reach any box directly with `ssh root@<subdomain>` over IPv6: default port
-22 with no extra flags or client config.
+Key users can reach a box directly with `ssh root@<subdomain>` over IPv6.
+From any network, including IPv4-only ones, `ssh <handle>@ssh.<base>`
+goes through the SSH gateway with the box's password or the owner's key
+([ssh-gateway.md](ssh-gateway.md)). Boxes themselves accept keys only.
 
 Readiness gate: for boxes with an IPv6, the worker marks a request `running`
 only after the host can open a TCP connection to `[ipv6]:22` and, when
@@ -20,8 +22,10 @@ IPv6 skip the gate. The panel shows no SSH hostname while a box is `provisioning
 
 The current showcase only reserves names under `lab.example.test`: it does
 not publish DNS or provision instances. The production worker publishes each
-box's AAAA, installs the requester's SSH key for root, and derives the
-address deterministically from the request ID so relaunches converge.
+box's AAAA, installs the requester's SSH key for root, makes sshd keys-only,
+installs the gateway key, records the box's host keys for the gateway, and
+derives the address deterministically from the request ID so relaunches
+converge.
 
 Data path (prod host): Route64 routes the /64 to the host over the
 WireGuard tunnel `r64lan` (`wg-quick@r64lan`, which also carries the host's
@@ -39,9 +43,9 @@ list `<IPV6_PREFIX>::ffff/64`.
 Panel edge: Traefik serves the panel hostname with Let's Encrypt DNS-01
 (`CF_DNS_API_TOKEN`, `ACME_EMAIL` in `infra/private/traefik.env`, never
 committed; see `infra/traefik/compose.yml`). The panel routes from labels on
-the prod api/web containers (`infra/prod/compose.yml`). The worker never writes
-per-server SSH route files: boxes are reached directly over IPv6, never
-proxied through Traefik. Two HTTP exceptions, both written by the worker:
+the prod api/web containers (`infra/prod/compose.yml`). the worker never writes
+per-server SSH route files: SSH never goes through Traefik (direct IPv6, or
+the SSH gateway, which reads its routes from the database). Two HTTP exceptions, both written by the worker:
 desktop GUI VMs (per-desktop `gui-<instanceName>.yml`, see below) and web
 apps of managed services (one `apps-<env>.yml` per env, see
 [services.md](services.md#web-addresses)). Both proxy HTTP to the box's
@@ -55,9 +59,9 @@ is not used at all for DNS-only traffic. Traefik must serve its own certificate.
 Certs: Traefik ACME DNS-01 via `CF_DNS_API_TOKEN` (template: Edit zone DNS,
 scoped to the zone). See `infra/traefik/compose.yml`.
 
-IPv4 CGNAT/port filtering affects only the v4 panel edge, never box SSH:
-compare router WAN IPv4 with the public address to diagnose panel
-reachability, but boxes only need the routed /64. No VPS is required for
+IPv4 CGNAT/port filtering affects the v4 panel edge and the gateway's IPv4
+path (router WAN :22 → kitchen :2222): compare router WAN IPv4 with the
+public address to diagnose either. Direct IPv6 SSH only needs the routed /64. No VPS is required for
 the localhost showcase.
 
 The existing Traefik compose is a deployment starting point, **not launched**
@@ -99,7 +103,7 @@ between the migration and its restart), and logs how many rows it inserted.
 
 ## Desktop GUI exception (per-desktop HTTPS via Traefik) + worker topology
 
-SSH stays direct-v6 (above). Desktop hostnames resolve via wildcard DNS
+SSH stays direct-v6 or goes through the SSH gateway (above). Desktop hostnames resolve via wildcard DNS
 (`*.dev.<base>` + `*.homehost.risktozero.sh` A/AAAA at the edge host — no
 per-VM desktop record). Traefik serves each `<label>-vnc.<base>` with the
 same LE wildcard DNS-01 cert (flat names stay one level).

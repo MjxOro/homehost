@@ -97,8 +97,11 @@ Boxes reach the internet over IPv6 only while `incusbr0` holds the /64
 gateway (`<IPV6_PREFIX>::ffff/64`, see `docs/networking.md`). Incus disables
 IPv6 on the bridge on every daemon start, so a checker keeps it in place:
 `homehost-brnet.sh` reads `IPV6_PREFIX` from `infra/private/worker.env`,
-re-enables IPv6 on the bridge and re-adds the address when missing. It runs
-after every Incus start and every 30s, and logs only when it repairs
+re-enables IPv6 on the bridge and re-adds the address when missing. It also
+keeps the SSH gateway's public address `<IPV6_PREFIX>::22/128` on the bridge
+and the nftables table `inet homehost_sshgw` that redirects `[::22]:22` to the
+gateway's `:2222` (kitchen's own sshd holds `[::]:22`; `docs/ssh-gateway.md`).
+It runs after every Incus start and every 30s, and logs only when it repairs
 something. Install or update:
 
 ```bash
@@ -109,6 +112,14 @@ sudo systemctl reenable homehost-brnet.service homehost-brnet.timer
 sudo systemctl start homehost-brnet.timer homehost-brnet.service
 journalctl -u homehost-brnet -n 5   # "incusbr0: restored ..." after a repair
 ```
+
+## SSH gateway
+
+`homehost-sshgw.service` (host systemd) runs the gateway built from
+`apps/sshgw`; setup, DNS and router steps are in `docs/ssh-gateway.md`
+("Setup"). `bun run prod:sshgw` builds it and restarts it only when the
+binary or unit changed. The router forwards WAN TCP 22 to
+`192.168.1.16:2222`; it must never forward to kitchen's own `:22`.
 
 ## Baked plan images
 

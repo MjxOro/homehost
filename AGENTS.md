@@ -8,7 +8,7 @@ Read this before touching the repo. Violations get reverted.
 
 ## Overview
 
-Self-hosted VM/container hosting portal: Fastify + Effect control plane, React SPA, and a host-side Go worker that provisions Incus instances (native Incus API) with v6 addresses and Cloudflare DNS.
+Self-hosted VM/container hosting portal: Fastify + Effect control plane, React SPA, a host-side Go worker that provisions Incus instances (native Incus API) with v6 addresses and Cloudflare DNS, and a Go SSH gateway that routes `ssh <box>@ssh.<base>` to boxes from any network.
 
 ## Structure
 
@@ -17,6 +17,7 @@ homehost/
 ├── apps/api/          # control plane; routes in src/app.ts (OAuth in src/auth/oauth.ts), domain in src/domain, SQL in migrations/
 ├── apps/web/          # SPA (TanStack Router/Query, Tailwind v4)
 ├── apps/worker/       # Go provisioning loop; binary built from the checkout, run by host systemd (dev stack: image)
+├── apps/sshgw/        # SSH gateway (Go): username-routed bastion, rate limits/bans, metadata-only tracking; host systemd unit `homehost-sshgw`
 ├── apps/cli/          # `homehost` Go CLI (stdlib only) for agent access tokens; `bun run cli:build`, `bun run test:cli`; released by tag `cli-vX.Y.Z`, installed via the panel's `/install.sh`
 ├── packages/shared/   # @homehost/shared cross-process contract; no build step, consumed from src
 ├── packages/sites/    # @homehost/sites: JSON site spec -> static site, LLM generation via OpenRouter
@@ -39,6 +40,7 @@ Child guides: `apps/api/AGENTS.md`, `apps/web/AGENTS.md`, `apps/worker/AGENTS.md
 | Shared API types / plans | `packages/shared/src/control-plane.ts`, `plans.ts` | contract for api + web; worker reads it via generated `apps/worker/internal/contract/contract.json` |
 | Web data fetching | `apps/web/src/lib/api.ts`, `lib/query.ts` | entry `src/main.tsx` -> `router.tsx` |
 | Provisioning behaviour | `apps/worker/internal/worker/jobs.go` | Incus adapter `internal/incus`; prod unit `infra/worker/homehost-worker.service` |
+| SSH gateway (routing, auth, limits, tracking) | `apps/sshgw/internal/{gateway,routes,policy,audit}` | spec `docs/ssh-gateway.md`; unit `infra/sshgw/homehost-sshgw.service`; box side `apps/worker/internal/worker/access.go` + `sshreconcile.go` |
 | Agent access (tokens, MCP, `homehost`) | `apps/api/src/agent-access.ts`, `apps/worker/internal/worker/execs.go`, `apps/cli` | spec `docs/agent-access.md`; exec queue `machine_execs` |
 | Site generation | `packages/sites/src/index.ts`, `cli.ts` | graded by `packages/bench/src/cli.ts` |
 | Plan images (what boxes boot from) | `infra/host/build-images.sh` | aliases in `plans.ts`; weekly `homehost-images.timer` |
@@ -75,6 +77,7 @@ Child guides: `apps/api/AGENTS.md`, `apps/web/AGENTS.md`, `apps/worker/AGENTS.md
 - `bun run db:migrate` — ledger-tracked, advisory-locked, safe to re-run.
 - `bun run worker:contract` — regenerate the Go worker's contract + parity vectors from `@homehost/shared`; run after changing plans, recipes, setup rules or stream profiles, and commit the output (CI diffs it).
 - `bun run test:worker` — `go vet` + `go test` for the worker; DB suites run when `TEST_DATABASE_URL` is set.
+- `bun run test:sshgw` — `go vet` + `go test -race` for the SSH gateway; DB suites run when `TEST_DATABASE_URL` is set.
 - `bun run bench:provision [--env prod|dev] [--days N] [--recent N] [--json]` — read-only provisioning benchmark: build time per plan, per-phase p50/p90 from `provision_jobs.timings`, recipe setup steps, recent builds, failure rate.
 - Also: `dev:check`, `dev:migrate`, `host:check`, `host:setup`, `prod:build|up|down|logs|deploy`, `worker`, `bench`, `test:reset`, `format`, `format:check`.
 
@@ -83,11 +86,13 @@ Child guides: `apps/api/AGENTS.md`, `apps/web/AGENTS.md`, `apps/worker/AGENTS.md
 - Prod is live mode (`SHOWCASE_MODE=false`). NEVER ship showcase copy, personas, or demo sessions in live paths.
 - `/api/demo/session` 404s in live. Signed-out landing stays chromeless by design.
 
-## Networking (V6-only)
+## Networking (v6 boxes + SSH gateway)
 
-- Hosts get a stable IPv6 from `IPV6_PREFIX` + Cloudflare AAAA. `ssh root@<sub>...:22` — no `-p`, no ProxyCommand, no NAT, no Traefik TCP routes.
+- Hosts get a stable IPv6 from `IPV6_PREFIX` + Cloudflare AAAA. Key users can `ssh root@<sub>` directly over IPv6.
+- Everyone else, including IPv4-only networks, uses the SSH gateway: `ssh <handle>@ssh.<base>` (password or key), `docs/ssh-gateway.md`. No `-p`, no ProxyCommand, no per-box NAT, no Traefik TCP routes.
+- Boxes accept SSH keys only; the SSH password is verified at the gateway (sha256 in `server_requests.ssh_password_hash`). Never re-enable password auth on a box.
 - Container v6 is configured in-guest (netplan); `incus config device override eth0 ipv6.address` is rejected by the bridge — don't try.
-- Keep the `ssh_port` DB column. Never surface SSH ports in UI, types, or API responses (a managed service's app `port` is user config, not an SSH port).
+- Keep the `ssh_port` DB column. Never surface SSH ports in UI, types, or API responses (a managed service's app `port` is user config, not an SSH port). The gateway's `:2222` is a host detail behind the router's `:22`; never show it either.
 - The edge proxies HTTP only, in two worker-written cases: desktops (`gui-*.yml`) and managed-service web apps (`apps-<env>.yml`, `docs/services.md#web-addresses`).
 
 ## Workflow
@@ -119,7 +124,8 @@ Child guides: `apps/api/AGENTS.md`, `apps/web/AGENTS.md`, `apps/worker/AGENTS.md
 - GitHub scanner alerts on fixture literals: test passwords are `randomUUID()` per run, never string literals.
 - Passwords: `randomBytes(18).base64url`, one-read `credentials`, then `CONSUMED`. Shred temp keys. The worker passes user-data through the Incus API, never argv or error text.
 - Cookies: `__Host-` prefix, `Secure`, `HttpOnly`, `SameSite=Lax`. No auth state in `localStorage`.
-- Containers: `PermitRootLogin` + one-time password or request-time pubkey only; keys `600`.
+- Boxes: sshd keys only (`PasswordAuthentication no`, `PermitRootLogin prohibit-password`); the gateway key sits in `/etc/ssh/homehost/root.keys` restricted `from="10.0.0.1"`; keys `600`. The one-time SSH password is a gateway credential, never set on the box.
+- SSH gateway tracking is metadata only (time, IP, box, method, key fingerprint, outcome, bytes); never record session content, commands or passwords.
 - Multi-agent work: disjoint file ownership per agent, contracts up front (shared types in `@homehost/shared`), orchestrator runs gates — workers skip them.
 
 ## Notes

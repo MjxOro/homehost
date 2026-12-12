@@ -43,6 +43,8 @@ services:
     environment:
       DATABASE_URL: postgres://homehost:homehost@postgres:5432/homehost
       SHOWCASE_MODE: "false"
+      # Public SSH gateway (apps/sshgw on the host), shown as `ssh <box>@<host>`.
+      SSH_GATEWAY_HOST: ssh.homehost.risktozero.sh
       # On SIGTERM /api/health turns 503 so Traefik drops this replica, and
       # requests keep being served this long before the server closes.
       SHUTDOWN_DRAIN_MS: "5000"
