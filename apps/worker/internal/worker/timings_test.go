@@ -13,31 +13,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// bootingIncus launches every instance straight to Running with an address.
-type bootingIncus struct {
-	Incus
-}
-
-func (bootingIncus) EnsureProject(context.Context, string) error { return nil }
-
-func (bootingIncus) Delete(context.Context, string, string) error { return ErrNotFound }
-
-func (bootingIncus) Launch(context.Context, string, string, LaunchSpec) error { return nil }
-
-func (bootingIncus) State(context.Context, string, string) (InstanceState, error) {
-	return InstanceState{Status: "Running", IPv4: "10.0.0.9"}, nil
-}
-
-func (bootingIncus) Exec(context.Context, string, string, []string, time.Duration) ExecResult {
-	zero := 0
-	return ExecResult{ExitCode: &zero}
-}
-
 func provisionLeased(t *testing.T, db *pgxpool.Pool, requestID string) *job {
 	t.Helper()
 	ctx := context.Background()
 	w := New(Config{ProvisionAttempts: 5, BootTimeout: time.Minute, RoutesDir: os.TempDir()},
-		db, bootingIncus{}, nil, log.New(io.Discard, "", 0))
+		db, &bootingIncus{hostKeyOutput: keyLine(ed25519Key(t)) + "\n"}, nil, log.New(io.Discard, "", 0))
+	w.probeTCP = func(context.Context, string, int) bool { return true }
 	if _, err := db.Exec(ctx, `INSERT INTO provision_jobs (request_id, action) VALUES ($1, 'provision')`, requestID); err != nil {
 		t.Fatal(err)
 	}
@@ -73,8 +54,8 @@ func TestProvisionRecordsPhaseTimingsAndBuildTime(t *testing.T) {
 	for _, p := range got.Phases {
 		names = append(names, p.Name)
 	}
-	// No IPv6 prefix configured: no DNS publish and no readiness gate.
-	want := []string{"prepare", "launch", "boot", "container_ssh", "finalize"}
+	// No IPv6 prefix configured: no DNS publish; the gate probes the IPv4.
+	want := []string{"prepare", "launch", "boot", "container_ssh", "ready_gate", "ssh_baseline", "finalize"}
 	if got.Attempt != 1 || !reflect.DeepEqual(names, want) {
 		t.Fatalf("timings = attempt %d phases %v, want attempt 1 phases %v", got.Attempt, names, want)
 	}

@@ -88,10 +88,25 @@ func (w *Worker) setRequest(ctx context.Context, requestID, status string, insta
 	return err
 }
 
-func (w *Worker) setInstancePassword(ctx context.Context, requestID, password string) error {
+// setSSHPassword stores a fresh SSH password for its one dashboard read and
+// the hash the gateway checks, together.
+func (w *Worker) setSSHPassword(ctx context.Context, requestID, password string) error {
 	_, err := w.db.Exec(ctx, `
-		UPDATE server_requests SET instance_password = $2, updated_at = now() WHERE id = $1
-	`, requestID, password)
+		UPDATE server_requests
+		SET instance_password = $2, ssh_password_hash = $3, updated_at = now()
+		WHERE id = $1
+	`, requestID, password, passwordHash(password))
+	return err
+}
+
+// setSSHHostKeys stores the box's host keys and the fingerprint of the
+// gateway key now installed on it (NULL without a gateway key).
+func (w *Worker) setSSHHostKeys(ctx context.Context, requestID, hostKeys, gatewayFP string) error {
+	_, err := w.db.Exec(ctx, `
+		UPDATE server_requests
+		SET ssh_host_keys = $2, ssh_gateway_key = NULLIF($3::text, ''), updated_at = now()
+		WHERE id = $1
+	`, requestID, hostKeys, gatewayFP)
 	return err
 }
 

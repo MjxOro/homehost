@@ -32,6 +32,7 @@ const PROVISION_PHASES = [
   "ready_gate",
   "ready_gate.ssh",
   "ready_gate.dns",
+  "ssh_baseline",
   "finalize",
 ] as const;
 
@@ -45,6 +46,7 @@ const SHORT: Record<string, string> = {
   ready_gate: "gate",
   "ready_gate.ssh": "gate:ssh",
   "ready_gate.dns": "gate:dns",
+  ssh_baseline: "ssh-keys",
   finalize: "final",
 };
 

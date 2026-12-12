@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,12 @@ type Config struct {
 	// ExecConcurrency is how many agent operations (machine_execs) run at
 	// once, beside the serial provisioning loop.
 	ExecConcurrency int
+	// GatewayKey is the SSH gateway's client key installed in every box's
+	// root.keys; zero without SSH_GATEWAY_PUBKEY_FILE.
+	GatewayKey GatewayKey
+	// GatewaySourceIP is the gateway's upstream source address
+	// (SSH_GATEWAY_SOURCE_IP); the zero Addr when unset.
+	GatewaySourceIP netip.Addr
 }
 
 // Worker runs jobs one at a time.
@@ -62,19 +69,22 @@ type Worker struct {
 	execWake chan struct{}
 	// probeTCP reports whether host:port accepts a connection.
 	probeTCP func(ctx context.Context, host string, port int) bool
+	// sshBaseline is the box SSH baseline script for this configuration.
+	sshBaseline string
 }
 
 func New(cfg Config, db *pgxpool.Pool, incus Incus, dns DNS, logger *log.Logger) *Worker {
 	return &Worker{
-		cfg:      cfg,
-		db:       db,
-		incus:    incus,
-		dns:      dns,
-		log:      logger,
-		stop:     make(chan struct{}),
-		wake:     make(chan struct{}, 1),
-		execWake: make(chan struct{}, 1),
-		probeTCP: tcpConnects,
+		cfg:         cfg,
+		db:          db,
+		incus:       incus,
+		dns:         dns,
+		log:         logger,
+		stop:        make(chan struct{}),
+		wake:        make(chan struct{}, 1),
+		execWake:    make(chan struct{}, 1),
+		probeTCP:    tcpConnects,
+		sshBaseline: sshBaselineScript(cfg.GatewayKey, cfg.GatewaySourceIP),
 	}
 }
 
@@ -162,6 +172,11 @@ func (w *Worker) Run() error {
 		defer close(appRoutes)
 		w.runAppRoutes(ctx)
 	}()
+	sshReconcile := make(chan struct{})
+	go func() {
+		defer close(sshReconcile)
+		w.runSSHReconcile(ctx)
+	}()
 	w.log.Printf("worker up (%s): listening + polling provision_jobs", w.cfg.Env)
 	for !w.shuttingDown() {
 		if err := w.tick(ctx); err != nil {
@@ -171,6 +186,7 @@ func (w *Worker) Run() error {
 	}
 	<-execs
 	<-appRoutes
+	<-sshReconcile
 	w.log.Print("worker down")
 	return nil
 }

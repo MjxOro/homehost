@@ -152,13 +152,17 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 	bakeDesktop := desktop != nil && desktopEnv == "ubuntu-xfce"
 
 	// SSH access for every plan: VMs via cloud-init user-data at launch,
-	// containers via in-guest sshd setup after boot (they ignore cloud-init).
-	// Access is decided at launch: deleted-while-queued requests never mint
-	// secrets. The password persists for its one dashboard read.
+	// containers via in-guest sshd setup after boot (they ignore cloud-init),
+	// both re-checked by the keys-only baseline once reachable. Access is
+	// decided at launch: deleted-while-queued requests never mint secrets.
+	// The box never gets the password: only the gateway checks its hash, and
+	// the plaintext persists for its one dashboard read.
+	if err := w.setSSHPassword(ctx, req.id, newPassword()); err != nil {
+		return err
+	}
 	var ipv6 string
 	if isVM {
-		password := newPassword()
-		userData := buildUserData(deref(req.sshPubkey), password)
+		userData := buildUserData(deref(req.sshPubkey), w.cfg.GatewayKey)
 		// The desktop gets its own persistent secret (desktop_password),
 		// independent of the one-read root OTP. The panel proxy injects it as
 		// Basic auth; the browser never sees it.
@@ -176,9 +180,6 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 		if ipv6 != "" {
 			spec.Config["user.network-config"] = buildNetConfig(ipv6, gatewayOf(w.cfg.IPv6Prefix))
 		}
-		if err := w.setInstancePassword(ctx, req.id, password); err != nil {
-			return err
-		}
 		if err := w.setDesktopPassword(ctx, req.id, desktopPassword); err != nil {
 			return err
 		}
@@ -194,18 +195,15 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 	}
 	j.timer.mark("boot")
 	if !isVM {
-		// Same password shape as the VM path; a nonzero guest exit fails the
-		// attempt so the attempts-capped requeue covers apt flakes. Containers
-		// get the same static v6 as VMs, applied in-guest.
-		password := newPassword()
+		// A nonzero guest exit fails the attempt so the attempts-capped
+		// requeue covers apt flakes. Containers get the same static v6 as
+		// VMs, applied in-guest.
 		containerIPv6 := contract.Ipv6ForInstance(w.cfg.IPv6Prefix, req.id)
 		if containerIPv6 != "" {
 			ipv6 = containerIPv6
 		}
-		if err := w.setInstancePassword(ctx, req.id, password); err != nil {
-			return err
-		}
-		if err := w.provisionContainerSSH(ctx, project, name, password, deref(req.sshPubkey), containerIPv6); err != nil {
+		script := containerSSHScript(deref(req.sshPubkey), containerIPv6, w.cfg.IPv6Prefix, w.sshBaseline)
+		if _, err := w.runGuestScript(ctx, project, name, "sshd setup", script, 5*time.Minute); err != nil {
 			return err
 		}
 		j.timer.mark("container_ssh")
@@ -227,7 +225,29 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 			return err
 		}
 		j.timer.mark("ready_gate")
+	} else {
+		// v4-only host: sshd answering on the private address gates the
+		// baseline (on VMs, cloud-init's first-boot host keys exist by then).
+		err := pollChecks(ctx, []readinessCheck{{
+			failure: fmt.Sprintf("box not reachable at %s:22", ipv4),
+			run: func(ctx context.Context) (bool, error) {
+				return w.probeTCP(ctx, ipv4, 22), nil
+			},
+		}}, w.cfg.ReadyTimeout, 2*time.Second)
+		if err != nil {
+			return err
+		}
+		j.timer.mark("ready_gate")
 	}
+	// Keys-only sshd plus the gateway key, and the host keys the gateway pins.
+	hostKeys, err := w.applySSHBaseline(ctx, project, name)
+	if err != nil {
+		return err
+	}
+	if err := w.setSSHHostKeys(ctx, req.id, hostKeys, w.cfg.GatewayKey.Fingerprint); err != nil {
+		return err
+	}
+	j.timer.mark("ssh_baseline")
 	if bakeDesktop && desktopHostname != "" {
 		// Backend is the guest IPv4 (the edge net has no v6). Desktop DNS is
 		// wildcard-only, so no per-VM desktop record is written here.
@@ -269,11 +289,26 @@ func (w *Worker) failProvision(ctx context.Context, req *request, j *job, messag
 	return w.finishJob(ctx, j, "failed", &message)
 }
 
-func (w *Worker) provisionContainerSSH(ctx context.Context, project, name, password, sshPubkey, containerIPv6 string) error {
-	script := containerSSHScript(password, sshPubkey, containerIPv6, w.cfg.IPv6Prefix)
-	run := w.incus.Exec(ctx, project, name, []string{"sh", "-euc", script}, 5*time.Minute)
+// sshBaselineTimeout bounds one baseline run, in provisioning and reconcile.
+const sshBaselineTimeout = 60 * time.Second
+
+// applySSHBaseline runs the box SSH baseline and returns the box's host keys
+// as stored in ssh_host_keys.
+func (w *Worker) applySSHBaseline(ctx context.Context, project, name string) (string, error) {
+	output, err := w.runGuestScript(ctx, project, name, "ssh baseline", w.sshBaseline, sshBaselineTimeout)
+	if err != nil {
+		return "", err
+	}
+	return parseHostKeys(output)
+}
+
+// runGuestScript runs script with `sh -euc` and returns its output. Any
+// outcome but exit 0 fails, quoting the output up to the host key marker
+// (the script itself never reaches the error).
+func (w *Worker) runGuestScript(ctx context.Context, project, name, what, script string, timeout time.Duration) (string, error) {
+	run := w.incus.Exec(ctx, project, name, []string{"sh", "-euc", script}, timeout)
 	if run.ExitCode != nil && *run.ExitCode == 0 && !run.TimedOut {
-		return nil
+		return run.Output, nil
 	}
 	reason := "timed out"
 	if !run.TimedOut {
@@ -282,7 +317,8 @@ func (w *Worker) provisionContainerSSH(ctx context.Context, project, name, passw
 			reason = fmt.Sprintf("exit %d", *run.ExitCode)
 		}
 	}
-	return fmt.Errorf("incus exec %s: sshd setup failed (%s)\n%s", name, reason, strings.TrimSpace(run.Output))
+	output, _, _ := strings.Cut(run.Output, hostKeysMarker)
+	return "", fmt.Errorf("incus exec %s: %s failed (%s)\n%s", name, what, reason, strings.TrimSpace(output))
 }
 
 func (w *Worker) waitForAddress(ctx context.Context, project, name string) string {

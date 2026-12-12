@@ -5,8 +5,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -46,6 +48,38 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
+// gatewayEnv reads the optional SSH gateway settings: SSH_GATEWAY_SOURCE_IP
+// (the gateway's upstream source address, pinned with from= on boxes) and
+// SSH_GATEWAY_PUBKEY_FILE (the gateway's client public key, installed on
+// every box). Either one set but unusable fails startup, and so does a key
+// without a source IP: the gateway key is only ever installed pinned.
+func gatewayEnv() (worker.GatewayKey, netip.Addr, error) {
+	var sourceIP netip.Addr
+	if raw := os.Getenv("SSH_GATEWAY_SOURCE_IP"); raw != "" {
+		addr, err := netip.ParseAddr(raw)
+		if err != nil || addr.Zone() != "" {
+			return worker.GatewayKey{}, netip.Addr{}, fmt.Errorf("SSH_GATEWAY_SOURCE_IP: %q is not an IP address", raw)
+		}
+		sourceIP = addr.Unmap()
+	}
+	path := os.Getenv("SSH_GATEWAY_PUBKEY_FILE")
+	if path == "" {
+		return worker.GatewayKey{}, sourceIP, nil
+	}
+	if !sourceIP.IsValid() {
+		return worker.GatewayKey{}, netip.Addr{}, errors.New("SSH_GATEWAY_PUBKEY_FILE is set but SSH_GATEWAY_SOURCE_IP is not: the gateway key is only installed pinned to its source IP")
+	}
+	pub, err := os.ReadFile(path)
+	if err != nil {
+		return worker.GatewayKey{}, netip.Addr{}, fmt.Errorf("SSH_GATEWAY_PUBKEY_FILE: %w", err)
+	}
+	key, err := worker.ParseGatewayKey(pub, sourceIP)
+	if err != nil {
+		return worker.GatewayKey{}, netip.Addr{}, fmt.Errorf("SSH_GATEWAY_PUBKEY_FILE %s: %w", path, err)
+	}
+	return key, sourceIP, nil
+}
+
 func run(logger *log.Logger) error {
 	databaseURL := os.Getenv("DATABASE_URL")
 	if databaseURL == "" {
@@ -68,6 +102,10 @@ func run(logger *log.Logger) error {
 		}
 		ints[name] = n
 	}
+	gatewayKey, gatewaySourceIP, err := gatewayEnv()
+	if err != nil {
+		return err
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -86,6 +124,8 @@ func run(logger *log.Logger) error {
 		// Route files live in the checkout: the worker's cwd is the repo root.
 		RoutesDir:       filepath.Join(cwd, "infra", "traefik", "routes"),
 		ExecConcurrency: ints["WORKER_EXEC_CONCURRENCY"],
+		GatewayKey:      gatewayKey,
+		GatewaySourceIP: gatewaySourceIP,
 	}
 
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
