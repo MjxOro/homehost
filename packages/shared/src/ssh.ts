@@ -1,3 +1,20 @@
+// toSubdomain labels end in "-<32 hex request id>"; the gateway username
+// keeps only 8 of them so `ssh <handle>@<gateway>` stays typeable.
+const HANDLE_LABEL = /^(.+-)([0-9a-f]{32})$/;
+
+/**
+ * SSH gateway username for a box: its first DNS label, with a trailing
+ * 32-hex request id cut to 8 chars. The Go gateway (apps/sshgw) implements
+ * the same rule; both are pinned by the same vectors.
+ */
+export function sshGatewayHandle(subdomain: string): string {
+  const dot = subdomain.indexOf(".");
+  const label = dot === -1 ? subdomain : subdomain.slice(0, dot);
+  const match = HANDLE_LABEL.exec(label);
+  if (!match || match[1] === undefined || match[2] === undefined) return label;
+  return match[1] + match[2].slice(0, 8);
+}
+
 /** Longest accepted single-line public key, comment included. */
 export const SSH_KEY_MAX = 2048;
 

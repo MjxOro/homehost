@@ -99,6 +99,13 @@ export interface ServerRequest {
    * until built.
    */
   buildMs: number | null;
+  /**
+   * `ssh <user>@<host>` through the homehost SSH gateway, which works from
+   * IPv4 and IPv6 with the box's SSH password or the owner's key. Null until
+   * the box is running and enrolled with the gateway, or when the panel has
+   * no gateway configured.
+   */
+  sshGateway: { host: string; user: string } | null;
 }
 
 /** Body of POST /api/requests. */
@@ -130,7 +137,8 @@ export interface ActivityEvent {
     | "provision_failed"
     | "setup_started"
     | "setup_done"
-    | "setup_failed";
+    | "setup_failed"
+    | "ssh_password_reset";
   serverName: string;
   createdAt: string;
   detail: string | null;
@@ -174,8 +182,121 @@ export interface ApprovalResponse {
 }
 
 export interface CredentialsResponse {
-  /** One-time instance password, or null when key-based, unset, or already shown. */
+  /**
+   * The box's SSH password, shown once (used through the SSH gateway; the box
+   * itself accepts keys only). Null when key-based, unset, or already shown.
+   */
   password: string | null;
+}
+
+/** POST /api/requests/:id/ssh-password: the new SSH password, shown once. */
+export interface SshPasswordResponse {
+  password: string;
+}
+
+export type SshGatewayAuthMethod = "publickey" | "password";
+
+export type SshGatewayOutcome =
+  | "open"
+  | "closed"
+  | "interrupted"
+  | "auth_failed"
+  | "rate_limited"
+  | "policy_denied"
+  | "upstream_failed";
+
+/** One gateway connection that named a real target. Metadata only. */
+export interface SshGatewaySession {
+  id: string;
+  startedAt: string;
+  authedAt: string | null;
+  endedAt: string | null;
+  clientIp: string;
+  clientPort: number;
+  /** Gateway username the client asked for (box handle or static route). */
+  target: string;
+  /** Null for static routes. */
+  requestId: string | null;
+  userId: string | null;
+  authMethod: SshGatewayAuthMethod | null;
+  /** "SHA256:..." of the client key for publickey sign-ins. */
+  keyFingerprint: string | null;
+  outcome: SshGatewayOutcome;
+  authFailures: number;
+  /** Client -> box. */
+  bytesIn: number;
+  /** Box -> client. */
+  bytesOut: number;
+}
+
+export interface SshGatewaySessionsResponse {
+  sessions: SshGatewaySession[];
+}
+
+/** GET /api/admin/ssh/sessions: newest first. */
+export interface AdminSshSessionsResponse {
+  sessions: SshGatewaySession[];
+  /** Opaque; pass as `before` for the next (older) page. Null on the last page. */
+  nextBefore: string | null;
+}
+
+export type SshGatewayBanScope = "ip" | "password";
+
+export interface SshGatewayBan {
+  id: string;
+  scope: SshGatewayBanScope;
+  /** Network address form, e.g. "203.0.113.0/24". Set for scope ip only. */
+  cidr: string | null;
+  /** Box whose password sign-in is locked. Set for scope password only. */
+  requestId: string | null;
+  reason: string;
+  failures: number;
+  strike: number;
+  /** "gateway" for automatic bans, otherwise the operator's user id. */
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  liftedAt: string | null;
+  liftedBy: string | null;
+  /** Not lifted and not yet expired. */
+  active: boolean;
+}
+
+export interface SshGatewayBansResponse {
+  bans: SshGatewayBan[];
+}
+
+/** Body of POST /api/admin/ssh/bans. */
+export type CreateSshGatewayBanInput = (
+  { scope: "ip"; cidr: string } | { scope: "password"; requestId: string }
+) & {
+  /** 1..43200 (30 days). */
+  minutes: number;
+  /** 1..200 chars. */
+  reason: string;
+};
+
+/** Gateway counters summed over one UTC hour. */
+export interface SshGatewayStatsHour {
+  /** Start of the hour, ISO. */
+  hour: string;
+  connections: number;
+  rejectedBanned: number;
+  rejectedBusy: number;
+  handshakeFailed: number;
+  unknownTarget: number;
+  authFailed: number;
+  rateLimited: number;
+  policyDenied: number;
+  upstreamFailed: number;
+  sessionsOpened: number;
+  bansCreated: number;
+  droppedEvents: number;
+}
+
+/** GET /api/admin/ssh/stats: one row per hour, oldest first, zero-filled. */
+export interface SshGatewayStatsResponse {
+  stats: SshGatewayStatsHour[];
 }
 
 export interface DesktopSessionResponse {

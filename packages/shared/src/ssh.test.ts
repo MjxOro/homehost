@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { SSH_KEY_MAX, isValidSshPublicKey } from "./ssh.js";
+import { SSH_KEY_MAX, isValidSshPublicKey, sshGatewayHandle } from "./ssh.js";
 
 const ED =
   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIcfXKn/5G39jJ5beNyDe3WnorXY9oa5Cu2Cif8x5gWI alice@kitchen";
@@ -29,4 +29,32 @@ describe("ssh public-key gate", () => {
       false,
     );
   });
+});
+
+// Shared with the Go gateway's handle test: both sides must agree exactly.
+describe("ssh gateway handle", () => {
+  const vectors: [subdomain: string, handle: string][] = [
+    [
+      "web-matt-0123456789abcdef0123456789abcdef.homehost.risktozero.sh",
+      "web-matt-01234567",
+    ],
+    [
+      "srv-x-ffffffffffffffffffffffffffffffff.dev.homehost.risktozero.sh",
+      "srv-x-ffffffff",
+    ],
+    ["legacy-box.homehost.risktozero.sh", "legacy-box"],
+    [
+      "a-0123456789ABCDEF0123456789abcdef.homehost.risktozero.sh",
+      "a-0123456789ABCDEF0123456789abcdef",
+    ],
+    [
+      "0123456789abcdef0123456789abcdef.homehost.risktozero.sh",
+      "0123456789abcdef0123456789abcdef",
+    ],
+  ];
+  for (const [subdomain, handle] of vectors) {
+    test(subdomain, () => {
+      expect(sshGatewayHandle(subdomain)).toBe(handle);
+    });
+  }
 });

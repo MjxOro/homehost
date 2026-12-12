@@ -16,7 +16,7 @@ export {
   sameIpv6,
 } from "./readiness.js";
 export type { PollOptions, ReadinessCheck } from "./readiness.js";
-export { SSH_KEY_MAX, isValidSshPublicKey } from "./ssh.js";
+export { SSH_KEY_MAX, isValidSshPublicKey, sshGatewayHandle } from "./ssh.js";
 export {
   STREAM_MOBILE_MAX_MBPS,
   STREAM_PROFILES,
