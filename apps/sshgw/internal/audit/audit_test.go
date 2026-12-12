@@ -189,6 +189,15 @@ func testDB(t *testing.T) *pgxpool.Pool {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Install pgcrypto once in public under an advisory lock so parallel
+	// test schemas neither race on 0001_init.sql nor drop the extension on
+	// schema teardown.
+	if _, err := admin.Exec(ctx, `DO $$ BEGIN
+		PERFORM pg_advisory_xact_lock(hashtext('homehost_test_pgcrypto'));
+		CREATE EXTENSION IF NOT EXISTS pgcrypto SCHEMA public;
+	END $$`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatal(err)
 	}
