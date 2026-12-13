@@ -217,7 +217,7 @@ func (w *Worker) runExec(ctx context.Context, row *execRow) execOutcome {
 		if row.cwd != nil {
 			cwd = *row.cwd
 		}
-		res := w.incus.Run(ctx, project, name, RunSpec{
+		res := w.runtime.Run(ctx, project, name, RunSpec{
 			Argv:     []string{"/bin/sh", "-c", *row.command},
 			Cwd:      cwd,
 			Timeout:  timeout,
@@ -238,7 +238,7 @@ func (w *Worker) runExec(ctx context.Context, row *execRow) execOutcome {
 	case row.op == "read_file" && row.path != nil:
 		opCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		data, truncated, err := w.incus.ReadFile(opCtx, project, name, *row.path, row.maxBytes)
+		data, truncated, err := w.runtime.ReadFile(opCtx, project, name, *row.path, row.maxBytes)
 		switch {
 		case errors.Is(err, ErrNotFound):
 			return failedExec("file_not_found")
@@ -256,7 +256,7 @@ func (w *Worker) runExec(ctx context.Context, row *execRow) execOutcome {
 		if row.fileMode != nil {
 			mode = *row.fileMode
 		}
-		if err := w.incus.WriteFile(opCtx, project, name, *row.path, row.input, mode); err != nil {
+		if err := w.runtime.WriteFile(opCtx, project, name, *row.path, row.input, mode); err != nil {
 			w.log.Printf("exec %s: write failed on %s/%s", row.id, project, name)
 			return failedExec("exec_failed")
 		}

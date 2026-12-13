@@ -107,6 +107,59 @@ func TestParseGatewayKey(t *testing.T) {
 	}
 }
 
+func TestPinPublicKey(t *testing.T) {
+	key := ed25519Key(t)
+
+	for _, tc := range []struct {
+		name     string
+		addr     netip.Addr
+		comment  string
+		wantFrom string
+	}{
+		{name: "ipv4", addr: netip.MustParseAddr("10.0.0.2"), comment: "homehost-worker", wantFrom: "10.0.0.2"},
+		{name: "mapped ipv4", addr: netip.MustParseAddr("::ffff:10.0.0.2"), comment: "homehost-worker", wantFrom: "10.0.0.2"},
+		{name: "ipv6", addr: netip.MustParseAddr("2001:db8::2"), comment: "homehost-worker", wantFrom: "2001:db8::2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PinPublicKey(key, tc.addr, tc.comment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantLine := `from="` + tc.wantFrom + `" ` + keyLine(key) + " " + tc.comment + "\n"
+			if got.Line != wantLine {
+				t.Fatalf("line = %q, want %q", got.Line, wantLine)
+			}
+			if got.Fingerprint != ssh.FingerprintSHA256(key) {
+				t.Fatalf("fingerprint = %q, want %q", got.Fingerprint, ssh.FingerprintSHA256(key))
+			}
+		})
+	}
+
+	if _, err := PinPublicKey(nil, netip.MustParseAddr("10.0.0.2"), "homehost-worker"); err == nil {
+		t.Error("nil key accepted")
+	}
+	for name, addr := range map[string]netip.Addr{
+		"zero addr": {},
+		"zoned v6":  netip.MustParseAddr("fe80::1%eth0"),
+	} {
+		if _, err := PinPublicKey(key, addr, "homehost-worker"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	for name, comment := range map[string]string{
+		"empty":        "",
+		"space":        "two words",
+		"tab":          "tab\tword",
+		"newline":      "line\nbreak",
+		"double quote": `bad"comment`,
+		"single quote": "bad'comment",
+	} {
+		if _, err := PinPublicKey(key, netip.MustParseAddr("10.0.0.2"), comment); err == nil {
+			t.Errorf("comment %s: accepted", name)
+		}
+	}
+}
+
 func TestSSHBaselineScript(t *testing.T) {
 	const keysEcho = "' | base64 -d > /etc/ssh/homehost/root.keys.tmp\n"
 	t.Run("gateway", func(t *testing.T) {
@@ -138,6 +191,51 @@ func TestSSHBaselineScript(t *testing.T) {
 		}
 		if !strings.Contains(script, "addr=10.0.0.1 ") {
 			t.Fatalf("effective-config check lost its default address:\n%s", script)
+		}
+	})
+	t.Run("gateway and extra worker key", func(t *testing.T) {
+		gw, _ := testGatewayKey(t)
+		wk, err := PinPublicKey(ed25519Key(t), netip.MustParseAddr("10.0.0.2"), "homehost-worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := sshBaselineScript(gw, netip.MustParseAddr("10.0.0.1"), wk)
+		shellSyntaxOK(t, script)
+		start := strings.Index(script, "echo '")
+		end := strings.Index(script, keysEcho)
+		if start < 0 || end < start {
+			t.Fatalf("root.keys write missing:\n%s", script)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(script[start+len("echo '") : end])
+		if err != nil || string(decoded) != gw.Line+wk.Line {
+			t.Fatalf("root.keys = %q (%v), want %q", decoded, err, gw.Line+wk.Line)
+		}
+	})
+	t.Run("extra worker key without gateway", func(t *testing.T) {
+		wk, err := PinPublicKey(ed25519Key(t), netip.MustParseAddr("10.0.0.2"), "homehost-worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := sshBaselineScript(GatewayKey{}, netip.Addr{}, wk)
+		shellSyntaxOK(t, script)
+		start := strings.Index(script, "echo '")
+		end := strings.Index(script, keysEcho)
+		if start < 0 || end < start {
+			t.Fatalf("root.keys write missing:\n%s", script)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(script[start+len("echo '") : end])
+		if err != nil || string(decoded) != wk.Line {
+			t.Fatalf("root.keys = %q (%v), want %q", decoded, err, wk.Line)
+		}
+	})
+	t.Run("zero extra key is identical to omitted", func(t *testing.T) {
+		gw, _ := testGatewayKey(t)
+		src := netip.MustParseAddr("10.0.0.1")
+		if sshBaselineScript(gw, src, GatewayKey{}) != sshBaselineScript(gw, src) {
+			t.Fatal("zero extra key altered baseline script")
+		}
+		if sshBaselineScript(GatewayKey{}, netip.Addr{}, GatewayKey{}) != sshBaselineScript(GatewayKey{}, netip.Addr{}) {
+			t.Fatal("zero extra key altered no-gateway baseline script")
 		}
 	})
 
@@ -330,5 +428,76 @@ func TestContainerSSHScript(t *testing.T) {
 	}
 	if !strings.Contains(script, "addresses: [2001:db8:1::5/64]") {
 		t.Fatal("in-guest IPv6 setup missing")
+	}
+}
+
+func TestDesktopBootstrapScript(t *testing.T) {
+	plan := contract.PlanByID("desktop-ubuntu")
+	if plan == nil || plan.Desktop == nil {
+		t.Fatal("desktop-ubuntu plan missing")
+	}
+	desktop := *plan.Desktop
+	u := desktop.User
+
+	for _, tc := range []struct {
+		name     string
+		password string
+	}{
+		{name: "generated", password: newPassword()},
+		{name: "shell metacharacters", password: "p'a\"s$s$(id)`w"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := desktopBootstrapScript(desktop, u, tc.password)
+			shellSyntaxOK(t, script)
+			if strings.Contains(script, tc.password) {
+				t.Fatal("desktop password appeared unencoded in bootstrap script")
+			}
+			for _, want := range []string{
+				`Acquire::ForceIPv4 "true";`,
+				"/etc/apt/apt.conf.d/99-homehost-force-ipv4",
+				"chmod 0755 /home/" + u + "/.vnc/xstartup\n",
+				"chmod 0644 /etc/systemd/system/" + desktopService + "\n",
+				"systemctl daemon-reload && systemctl enable --now " + desktopService + "\n",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("desktop bootstrap missing %q", want)
+				}
+			}
+
+			extractB64 := func(suffix string) string {
+				t.Helper()
+				const prefix = "printf '%s' '"
+				end := strings.Index(script, suffix)
+				if end < 0 {
+					t.Fatalf("missing %q in script:\n%s", suffix, script)
+				}
+				start := strings.LastIndex(script[:end], prefix)
+				if start < 0 {
+					t.Fatalf("missing %q before %q", prefix, suffix)
+				}
+				decoded, err := base64.StdEncoding.DecodeString(script[start+len(prefix) : end])
+				if err != nil {
+					t.Fatalf("decode %q: %v", suffix, err)
+				}
+				return string(decoded)
+			}
+
+			if got := extractB64("' | base64 -d > /home/" + u + "/.vnc/xstartup\n"); got != desktopXstartup() {
+				t.Fatalf("xstartup = %q, want %q", got, desktopXstartup())
+			}
+			if got := extractB64("' | base64 -d > /etc/systemd/system/" + desktopService + "\n"); got != desktopSystemdUnit(desktop) {
+				t.Fatalf("systemd unit = %q, want %q", got, desktopSystemdUnit(desktop))
+			}
+			if got := extractB64("' | base64 -d | sudo -u " + u + " -H kasmvncpasswd -u " + u + " -w /home/" + u + "/.kasmpasswd"); got != tc.password+"\n"+tc.password+"\n" {
+				t.Fatalf("kasmvncpasswd stdin = %q, want password twice", got)
+			}
+
+			userIdx := strings.Index(script, "useradd -m -s /bin/bash "+u)
+			vncIdx := strings.Index(script, "mkdir -p /home/"+u+"/.vnc\n")
+			xstartupIdx := strings.Index(script, "> /home/"+u+"/.vnc/xstartup\n")
+			if userIdx < 0 || vncIdx < userIdx || xstartupIdx < vncIdx {
+				t.Fatalf("expected user creation -> .vnc dir -> xstartup write order (%d, %d, %d)", userIdx, vncIdx, xstartupIdx)
+			}
+		})
 	}
 }

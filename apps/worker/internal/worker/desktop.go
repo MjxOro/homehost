@@ -25,6 +25,7 @@ package worker
 // flipping it later is one line.
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -105,6 +106,15 @@ WantedBy=multi-user.target
 `, desktop.Display, desktop.KasmPort, desktop.User, kasmFlags(desktop))
 }
 
+// kasmvncpasswdCmd pipes password twice to kasmvncpasswd using base64 so
+// arbitrary characters in password can never break shell or YAML quoting.
+func kasmvncpasswdCmd(u, password string) string {
+	encoded := base64.StdEncoding.EncodeToString([]byte(password + "\n" + password + "\n"))
+	return "printf '%s' '" + encoded + "' | base64 -d | sudo -u " + u +
+		" -H kasmvncpasswd -u " + u + " -w /home/" + u + "/.kasmpasswd && chown " + u + ":" + u +
+		" /home/" + u + "/.kasmpasswd && chmod 0600 /home/" + u + "/.kasmpasswd"
+}
+
 // desktopRunCommands are the cloud-init runcmd lines (as root, after
 // `write_files:`). `kasmvncpasswd` with an explicit file
 // target writes headless from a 2-line pipe (proven on desk2); the
@@ -118,10 +128,37 @@ func desktopRunCommands(username, password string) []string {
 		"usermod -a -G ssl-cert " + u,
 		"make-ssl-cert generate-default-snakeoil --force-overwrite",
 		"mkdir -p /home/" + u + "/.vnc && chown " + u + ":" + u + " /home/" + u + "/.vnc",
-		`printf '%s\n%s\n' '` + password + `' '` + password + `' | sudo -u ` + u + " -H kasmvncpasswd -u " + u + " -w /home/" + u + "/.kasmpasswd && chown " + u + ":" + u + " /home/" + u + "/.kasmpasswd && chmod 0600 /home/" + u + "/.kasmpasswd",
+		kasmvncpasswdCmd(u, password),
 		"chown " + u + ":" + u + " /home/" + u + "/.vnc/xstartup && chmod 0755 /home/" + u + "/.vnc/xstartup",
 		"systemctl daemon-reload && systemctl enable --now " + desktopService,
 	}
+}
+
+// desktopBootstrapScript is the idempotent `sh -euc` script for providers
+// where Capabilities().CloudInitUserData is false (e.g. Proxmox VMs). It
+// ensures the IPv4 apt config, creates the desktop user and ~/.vnc, writes
+// xstartup and the KasmVNC systemd unit from base64, then runs
+// desktopRunCommands.
+func desktopBootstrapScript(desktop contract.DesktopConfig, username, password string) string {
+	u := username
+	xstartupB64 := base64.StdEncoding.EncodeToString([]byte(desktopXstartup()))
+	unitB64 := base64.StdEncoding.EncodeToString([]byte(desktopSystemdUnit(desktop)))
+
+	var b strings.Builder
+	b.WriteString("umask 022\n")
+	b.WriteString("mkdir -p /etc/apt/apt.conf.d /etc/logrotate.d /etc/systemd/system\n")
+	b.WriteString(`printf '%s\n' 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99-homehost-force-ipv4` + "\n")
+	b.WriteString("id " + u + " >/dev/null 2>&1 || useradd -m -s /bin/bash " + u + "\n")
+	b.WriteString("mkdir -p /home/" + u + "/.vnc\n")
+	b.WriteString("printf '%s' '" + xstartupB64 + "' | base64 -d > /home/" + u + "/.vnc/xstartup\n")
+	b.WriteString("chmod 0755 /home/" + u + "/.vnc/xstartup\n")
+	b.WriteString("printf '%s' '" + unitB64 + "' | base64 -d > /etc/systemd/system/" + desktopService + "\n")
+	b.WriteString("chmod 0644 /etc/systemd/system/" + desktopService + "\n")
+	for _, cmd := range desktopRunCommands(u, password) {
+		b.WriteString(cmd)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // omarchyRunCommands mirrors desktopRunCommands for the omarchy bake
@@ -139,7 +176,7 @@ func omarchyRunCommands(username, password string) []string {
 		"pacman -Syu --noconfirm && pacman -S --noconfirm --needed xorg-server xorg-xauth",
 		"su " + u + " -c 'git clone https://aur.archlinux.org/kasmvnc.git /tmp/kasmvnc-aur && cd /tmp/kasmvnc-aur && makepkg -si --noconfirm' && rm -rf /tmp/kasmvnc-aur",
 		"mkdir -p /home/" + u + "/.vnc && chown " + u + ":" + u + " /home/" + u + "/.vnc",
-		`printf '%s\n%s\n' '` + password + `' '` + password + `' | sudo -u ` + u + " -H kasmvncpasswd -u " + u + " -w /home/" + u + "/.kasmpasswd && chown " + u + ":" + u + " /home/" + u + "/.kasmpasswd && chmod 0600 /home/" + u + "/.kasmpasswd",
+		kasmvncpasswdCmd(u, password),
 		"chown " + u + ":" + u + " /home/" + u + "/.vnc/xstartup && chmod 0755 /home/" + u + "/.vnc/xstartup",
 		"systemctl daemon-reload && systemctl enable --now " + desktopService,
 	}

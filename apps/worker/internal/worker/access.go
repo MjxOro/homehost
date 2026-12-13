@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -69,14 +70,33 @@ type GatewayKey struct {
 	Fingerprint string
 }
 
+// PinPublicKey formats key as a /etc/ssh/homehost/root.keys line restricted
+// with from="..." to sourceIP. sourceIP must be valid, unmapped, and zone-free,
+// and comment must be a non-empty single word without whitespace or quotes.
+func PinPublicKey(key ssh.PublicKey, sourceIP netip.Addr, comment string) (GatewayKey, error) {
+	if key == nil {
+		return GatewayKey{}, errors.New("pinned key needs a public key")
+	}
+	sourceIP = sourceIP.Unmap()
+	if !sourceIP.IsValid() || sourceIP.Zone() != "" {
+		return GatewayKey{}, errors.New("pinned key needs a valid source IP")
+	}
+	if comment == "" {
+		return GatewayKey{}, errors.New("pinned key needs a comment")
+	}
+	for _, r := range comment {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f || r == '"' || r == '\'' {
+			return GatewayKey{}, errors.New("pinned key comment must be a single unquoted word")
+		}
+	}
+	line := fmt.Sprintf("from=%q %s %s\n", sourceIP.String(), strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))), comment)
+	return GatewayKey{Line: line, Fingerprint: ssh.FingerprintSHA256(key)}, nil
+}
+
 // ParseGatewayKey turns the gateway's OpenSSH public key file into its
 // root.keys line, restricted with from="..." to sourceIP (the gateway's
 // upstream source): an unrestricted gateway key is never installed.
 func ParseGatewayKey(pub []byte, sourceIP netip.Addr) (GatewayKey, error) {
-	sourceIP = sourceIP.Unmap()
-	if !sourceIP.IsValid() || sourceIP.Zone() != "" {
-		return GatewayKey{}, errors.New("gateway key needs the gateway's source IP")
-	}
 	key, _, options, rest, err := ssh.ParseAuthorizedKey(pub)
 	if err != nil {
 		return GatewayKey{}, fmt.Errorf("not an OpenSSH public key: %w", err)
@@ -87,8 +107,7 @@ func ParseGatewayKey(pub []byte, sourceIP netip.Addr) (GatewayKey, error) {
 	if len(strings.TrimSpace(string(rest))) > 0 {
 		return GatewayKey{}, errors.New("public key file must hold exactly one key")
 	}
-	line := `from="` + sourceIP.String() + `" ` + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))) + " homehost-gateway\n"
-	return GatewayKey{Line: line, Fingerprint: ssh.FingerprintSHA256(key)}, nil
+	return PinPublicKey(key, sourceIP, "homehost-gateway")
 }
 
 // sshdBaselineConf is /etc/ssh/sshd_config.d/01-homehost.conf. sshd keeps
@@ -112,18 +131,32 @@ const (
 )
 
 // sshBaselineScript is the idempotent box SSH baseline (VMs and containers),
-// run with `sh -euc`: keys-only sshd, the gateway's root.keys entry (empty
-// without a gateway), the legacy password drop-in removed, sshd checked and
-// reloaded, then the host keys printed after hostKeysMarker. The gateway
-// line travels base64-encoded so its content can never break quoting.
-func sshBaselineScript(gateway GatewayKey, sourceIP netip.Addr) string {
+// run with `sh -euc`: keys-only sshd, the gateway's (and any extraKeys')
+// root.keys entries (empty without any keys), the legacy password drop-in
+// removed, sshd checked and reloaded, then the host keys printed after
+// hostKeysMarker. The key lines travel base64-encoded so their content can
+// never break quoting.
+func sshBaselineScript(gateway GatewayKey, sourceIP netip.Addr, extraKeys ...GatewayKey) string {
 	verifyAddr := verifyAddrDefault
 	if sourceIP.IsValid() {
 		verifyAddr = sourceIP.String()
 	}
-	writeKeys := ": > " + gatewayKeysPath + ".tmp\n"
+	var keys strings.Builder
 	if gateway.Line != "" {
-		writeKeys = "echo '" + base64.StdEncoding.EncodeToString([]byte(gateway.Line)) + "' | base64 -d > " + gatewayKeysPath + ".tmp\n"
+		keys.WriteString(gateway.Line)
+	}
+	for _, k := range extraKeys {
+		if k.Line == "" {
+			continue
+		}
+		if keys.Len() > 0 && !strings.HasSuffix(keys.String(), "\n") {
+			keys.WriteByte('\n')
+		}
+		keys.WriteString(k.Line)
+	}
+	writeKeys := ": > " + gatewayKeysPath + ".tmp\n"
+	if keys.Len() > 0 {
+		writeKeys = "echo '" + base64.StdEncoding.EncodeToString([]byte(keys.String())) + "' | base64 -d > " + gatewayKeysPath + ".tmp\n"
 	}
 	return "umask 022\n" +
 		"mkdir -p /etc/ssh/sshd_config.d /etc/ssh/homehost /run/sshd\n" +

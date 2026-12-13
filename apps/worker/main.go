@@ -139,7 +139,8 @@ func run(logger *log.Logger) error {
 	}
 	defer db.Close()
 
-	instances, err := incus.Connect()
+	var runtime worker.Runtime
+	runtime, err = incus.Connect()
 	if err != nil {
 		return err
 	}
@@ -148,7 +149,7 @@ func run(logger *log.Logger) error {
 		dns = worker.NewCloudflare(token)
 	}
 
-	w := worker.New(cfg, db, instances, dns, logger)
+	w := worker.New(cfg, db, runtime, dns, logger)
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	go func() {

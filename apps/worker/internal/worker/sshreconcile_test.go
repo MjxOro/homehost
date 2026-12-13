@@ -84,10 +84,10 @@ func TestLoadStaleSSHBoxes(t *testing.T) {
 	}
 }
 
-// baselineIncus answers baseline runs per instance: a scripted output, or
+// baselineRuntime answers baseline runs per instance: a scripted output, or
 // a nonzero exit for instances in fail.
-type baselineIncus struct {
-	Incus
+type baselineRuntime struct {
+	Runtime
 	output string
 	fail   map[string]bool
 
@@ -96,7 +96,11 @@ type baselineIncus struct {
 	scripts []string
 }
 
-func (f *baselineIncus) Exec(_ context.Context, project, name string, argv []string, _ time.Duration) ExecResult {
+func (*baselineRuntime) Capabilities() Capabilities {
+	return Capabilities{Name: "incus", CloudInitUserData: true}
+}
+
+func (f *baselineRuntime) Exec(_ context.Context, project, name string, argv []string, _ time.Duration) ExecResult {
 	f.mu.Lock()
 	f.targets = append(f.targets, project+"/"+name)
 	f.scripts = append(f.scripts, argv[len(argv)-1])
@@ -109,7 +113,7 @@ func (f *baselineIncus) Exec(_ context.Context, project, name string, argv []str
 	return ExecResult{ExitCode: &code, Output: f.output}
 }
 
-func (f *baselineIncus) runs() []string {
+func (f *baselineRuntime) runs() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := slices.Clone(f.targets)
@@ -117,7 +121,7 @@ func (f *baselineIncus) runs() []string {
 	return out
 }
 
-func (f *baselineIncus) reset() {
+func (f *baselineRuntime) reset() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.targets, f.scripts = nil, nil
@@ -140,7 +144,7 @@ func TestReconcileSSHConvertsAndBacksOff(t *testing.T) {
 	host := ed25519Key(t)
 	ok := sshBoxFixture(t, db, "running", new("req-ok"), nil, nil)
 	broken := sshBoxFixture(t, db, "running", new("req-broken"), nil, nil)
-	fake := &baselineIncus{
+	fake := &baselineRuntime{
 		output: "Reloading\n" + hostKeysMarker + "\n" + keyLine(host) + " root@box\n",
 		fail:   map[string]bool{"req-broken": true},
 	}
@@ -241,5 +245,50 @@ func TestStoreReconciledSSHSkipsMovedRows(t *testing.T) {
 				t.Fatalf("host keys = %v after store %v", hostKeys, stored)
 			}
 		})
+	}
+}
+
+func TestLookupSSHHostKeys(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	wantKeys := keyLine(ed25519Key(t))
+
+	sshBoxFixture(t, db, "running", new("req-live"), new(wantKeys), nil)
+	sshBoxFixture(t, db, "provisioning", new("req-prov"), new(wantKeys), nil)
+	sshBoxFixture(t, db, "running", new("req-null"), nil, nil)
+	sshBoxFixture(t, db, "deleted", new("req-del"), new(wantKeys), nil)
+	sshBoxFixture(t, db, "rejected", new("req-rej"), new(wantKeys), nil)
+	otherEnv := sshBoxFixture(t, db, "running", new("req-other"), new(wantKeys), nil)
+	if _, err := db.Exec(ctx, `UPDATE server_requests SET subdomain = $2 WHERE id = $1`,
+		otherEnv.requestID, "ip-"+otherEnv.requestID+".other.example.test"); err != nil {
+		t.Fatal(err)
+	}
+
+	scoped := LookupSSHHostKeys(db, "lab.example.test")
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "req-live", want: wantKeys},
+		{name: "req-prov", want: wantKeys},
+		{name: "req-null", want: ""},
+		{name: "req-del", want: ""},
+		{name: "req-rej", want: ""},
+		{name: "req-other", want: ""},
+		{name: "req-missing", want: ""},
+	} {
+		got, err := scoped(ctx, "tenant-any", tc.name)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("scoped lookup(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	unscoped := LookupSSHHostKeys(db, "")
+	got, err := unscoped(ctx, "tenant-any", "req-other")
+	if err != nil || got != wantKeys {
+		t.Fatalf("unscoped lookup(req-other) = %q, %v; want %q", got, err, wantKeys)
 	}
 }

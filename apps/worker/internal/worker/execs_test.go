@@ -10,9 +10,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// execIncus scripts Run/ReadFile/WriteFile and records what the worker asked.
-type execIncus struct {
-	Incus
+// execRuntime scripts Run/ReadFile/WriteFile and records what the worker asked.
+type execRuntime struct {
+	Runtime
 	runs    []RunSpec
 	project string
 	name    string
@@ -23,13 +23,17 @@ type execIncus struct {
 	mode    int
 }
 
-func (f *execIncus) Run(_ context.Context, project, name string, spec RunSpec) RunResult {
+func (*execRuntime) Capabilities() Capabilities {
+	return Capabilities{Name: "incus", CloudInitUserData: true}
+}
+
+func (f *execRuntime) Run(_ context.Context, project, name string, spec RunSpec) RunResult {
 	f.project, f.name = project, name
 	f.runs = append(f.runs, spec)
 	return f.run
 }
 
-func (f *execIncus) ReadFile(_ context.Context, project, name, _ string, maxBytes int) ([]byte, bool, error) {
+func (f *execRuntime) ReadFile(_ context.Context, project, name, _ string, maxBytes int) ([]byte, bool, error) {
 	f.project, f.name = project, name
 	if f.readErr != nil {
 		return nil, false, f.readErr
@@ -40,7 +44,7 @@ func (f *execIncus) ReadFile(_ context.Context, project, name, _ string, maxByte
 	return f.read, false, nil
 }
 
-func (f *execIncus) WriteFile(_ context.Context, project, name, _ string, content []byte, mode int) error {
+func (f *execRuntime) WriteFile(_ context.Context, project, name, _ string, content []byte, mode int) error {
 	f.project, f.name = project, name
 	f.written, f.mode = content, mode
 	return nil
@@ -108,7 +112,7 @@ func runOne(t *testing.T, w *Worker) {
 func TestExecRunsCommandsAndFilesOnce(t *testing.T) {
 	db := testDB(t)
 	exit := 3
-	fake := &execIncus{
+	fake := &execRuntime{
 		run:  RunResult{ExitCode: &exit, Stdout: []byte("out"), Stderr: []byte("err")},
 		read: []byte("0123456789"),
 	}
@@ -150,7 +154,7 @@ func TestExecRunsCommandsAndFilesOnce(t *testing.T) {
 
 func TestExecFailuresUseStableCodes(t *testing.T) {
 	db := testDB(t)
-	fake := &execIncus{}
+	fake := &execRuntime{}
 	w := newTestWorker(db, fake, nil)
 	o := runningMachine(t, db)
 
@@ -183,7 +187,7 @@ func TestExecFailuresUseStableCodes(t *testing.T) {
 
 func TestExecClaimIsEnvScoped(t *testing.T) {
 	db := testDB(t)
-	w := newTestWorker(db, &execIncus{}, nil)
+	w := newTestWorker(db, &execRuntime{}, nil)
 	w.cfg.BaseDomain = "other.example.test"
 	o := runningMachine(t, db)
 	id := queueExec(t, db, o, "command", "true", nil, 10)
@@ -199,7 +203,7 @@ func TestExecClaimIsEnvScoped(t *testing.T) {
 
 func TestExecRecoveryAndPurge(t *testing.T) {
 	db := testDB(t)
-	w := newTestWorker(db, &execIncus{}, nil)
+	w := newTestWorker(db, &execRuntime{}, nil)
 	o := runningMachine(t, db)
 	ctx := context.Background()
 	running := queueExec(t, db, o, "command", "sleep 9", nil, 10)

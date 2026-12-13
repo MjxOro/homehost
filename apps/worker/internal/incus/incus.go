@@ -1,4 +1,4 @@
-// Package incus implements worker.Incus on the native Incus API over the
+// Package incus implements worker.Runtime on the native Incus API over the
 // local unix socket. No CLI subprocesses: errors carry HTTP status codes, and
 // instance config (user-data with passwords and keys) never appears in argv
 // or error text.
@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,12 +40,20 @@ const imageProject = "default"
 // image project and in each tenant copy, so older builds can be found.
 const imageProperty = "homehost.image"
 
-// Client is a worker.Incus backed by the local Incus daemon.
+// Client is a worker.Runtime backed by the local Incus daemon.
 type Client struct {
 	server incusclient.InstanceServer
 }
 
-var _ worker.Incus = (*Client)(nil)
+var _ worker.Runtime = (*Client)(nil)
+
+func (c *Client) Capabilities() worker.Capabilities {
+	return worker.Capabilities{
+		Name:                    "incus",
+		CloudInitUserData:       true,
+		ContainerNetworkManaged: false,
+	}
+}
 
 // Connect opens the local daemon socket ($INCUS_SOCKET or the default path).
 func Connect() (*Client, error) {
@@ -215,10 +224,21 @@ func (c *Client) Launch(ctx context.Context, project, name string, spec worker.L
 		}
 		instanceType = api.InstanceTypeVM
 	}
-	config := spec.Config
+	config := map[string]string{
+		"limits.cpu":    strconv.Itoa(spec.CPU),
+		"limits.memory": fmt.Sprintf("%dMiB", spec.MemoryMiB),
+	}
+	if spec.Nesting && !spec.VM {
+		config["security.nesting"] = "true"
+	}
+	if spec.UserData != "" {
+		config["user.user-data"] = spec.UserData
+	}
+	if spec.NetworkConfig != "" {
+		config["user.network-config"] = spec.NetworkConfig
+	}
 	devices := map[string]map[string]string{"root": root}
 	if spec.GPU {
-		config = maps.Clone(spec.Config)
 		config["nvidia.runtime"] = "true"
 		devices["gpu"] = map[string]string{"type": "gpu", "gputype": "physical"}
 	}

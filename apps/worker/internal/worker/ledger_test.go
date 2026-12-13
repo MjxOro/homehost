@@ -153,8 +153,8 @@ func requestIpv6(t *testing.T, db *pgxpool.Pool, requestID string) *string {
 	return ipv6
 }
 
-func newTestWorker(db *pgxpool.Pool, incus Incus, dns DNS) *Worker {
-	return New(Config{TeardownAttempts: 25, RoutesDir: os.TempDir()}, db, incus, dns, log.New(io.Discard, "", 0))
+func newTestWorker(db *pgxpool.Pool, runtime Runtime, dns DNS) *Worker {
+	return New(Config{TeardownAttempts: 25, RoutesDir: os.TempDir()}, db, runtime, dns, log.New(io.Discard, "", 0))
 }
 
 func TestSetIpv6ConcurrentRetriesKeepFirstSnapshot(t *testing.T) {
@@ -270,9 +270,9 @@ func TestReconcileInsertsMissingAssignmentsOnce(t *testing.T) {
 	}
 }
 
-// fakeIncus scripts Delete/Exists outcomes for teardown.
-type fakeIncus struct {
-	Incus
+// fakeRuntime scripts Delete/Exists outcomes for teardown.
+type fakeRuntime struct {
+	Runtime
 	t         *testing.T
 	wantName  string
 	deleteErr error
@@ -281,7 +281,11 @@ type fakeIncus struct {
 	events    *[]string
 }
 
-func (f *fakeIncus) Delete(_ context.Context, _, name string) error {
+func (*fakeRuntime) Capabilities() Capabilities {
+	return Capabilities{Name: "incus", CloudInitUserData: true}
+}
+
+func (f *fakeRuntime) Delete(_ context.Context, _, name string) error {
 	*f.events = append(*f.events, "delete")
 	if name != f.wantName {
 		f.t.Errorf("delete %q, want %q", name, f.wantName)
@@ -289,7 +293,7 @@ func (f *fakeIncus) Delete(_ context.Context, _, name string) error {
 	return f.deleteErr
 }
 
-func (f *fakeIncus) Exists(_ context.Context, _, name string) (bool, error) {
+func (f *fakeRuntime) Exists(_ context.Context, _, name string) (bool, error) {
 	*f.events = append(*f.events, "exists")
 	return f.exists, f.existsErr
 }
@@ -378,7 +382,7 @@ func TestTeardownReleasesHistoryOnlyOnceInstanceIsGone(t *testing.T) {
 			}
 			var events []string
 			w := newTestWorker(db,
-				&fakeIncus{t: t, wantName: wantName, deleteErr: tc.deleteErr, exists: tc.exists, existsErr: tc.existsErr, events: &events},
+				&fakeRuntime{t: t, wantName: wantName, deleteErr: tc.deleteErr, exists: tc.exists, existsErr: tc.existsErr, events: &events},
 				&fakeDNS{t: t, db: db, ip: ip, err: tc.dnsErr, events: &events})
 			if err := w.setIpv6(ctx, o.requestID, ip); err != nil {
 				t.Fatal(err)
@@ -419,7 +423,7 @@ func TestTeardownReleaseIsIdempotentAndAddressReusable(t *testing.T) {
 	o := fixture(t, db, "running", nil)
 	var events []string
 	w := newTestWorker(db,
-		&fakeIncus{t: t, wantName: instanceNameOf(o.requestID, o.subdomain), events: &events},
+		&fakeRuntime{t: t, wantName: instanceNameOf(o.requestID, o.subdomain), events: &events},
 		&fakeDNS{t: t, db: db, ip: testAddress, events: &events})
 	if err := w.setIpv6(ctx, o.requestID, testAddress); err != nil {
 		t.Fatal(err)
