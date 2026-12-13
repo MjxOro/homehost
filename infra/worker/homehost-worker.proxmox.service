@@ -1,0 +1,77 @@
+# Hardened systemd unit for running homehost-worker against Proxmox VE inside
+# the Homehost control-plane VM (no local Incus daemon or incus-admin group).
+#
+# Adjust User, Group, WorkingDirectory, EnvironmentFile, ExecStart, and
+# ReadWritePaths if your checkout lives under a user other than `homehost`
+# (or override them via a drop-in in /etc/systemd/system/homehost-worker.service.d/).
+#
+# Install on homehost-cp (pre-create infra/traefik/routes owned by User:Group
+# before starting Traefik or this unit so ReadWritePaths stays strictly enforced):
+#   sudo install -d -o homehost -g homehost -m 0755 \
+#     /home/homehost/projects/homehost/infra/traefik/routes
+#   sudo install -m 0644 infra/worker/homehost-worker.proxmox.service \
+#     /etc/systemd/system/homehost-worker.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now homehost-worker.service
+[Unit]
+Description=Homehost provisioning worker (Proxmox VE)
+Documentation=file:///home/homehost/projects/homehost/docs/proxmox.md
+# Prod Postgres runs in Docker; wait for network and Docker, and never exhaust
+# start limits on a slow cold boot.
+After=network-online.target docker.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=homehost
+Group=homehost
+WorkingDirectory=/home/homehost/projects/homehost
+# Mode-0600 private env (DATABASE_URL on loopback 55434, PROXMOX_*, CF_*, IPV6_PREFIX).
+EnvironmentFile=/home/homehost/projects/homehost/infra/private/worker.env
+Environment=WORKER_PROVIDER=proxmox
+Environment=WORKER_ENV=prod
+# Built from apps/worker (`go -C apps/worker build -trimpath -o apps/worker/bin/homehost-worker .`).
+ExecStart=/home/homehost/projects/homehost/apps/worker/bin/homehost-worker
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+# Sandboxing: the Proxmox worker only needs HTTPS to PVE :8006 + Cloudflare,
+# TCP to loopback Postgres :55434, SSH/SFTP to LXC boxes on vmbr1, read access
+# to its private key/token/CA files, and write access to infra/traefik/routes.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/homehost/projects/homehost/infra/traefik/routes
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# Deny with EPERM rather than SIGSYS so Go runtime probes degrade cleanly.
+SystemCallErrorNumber=EPERM
+# Route files in infra/traefik/routes must stay readable by Traefik; secret
+# files in infra/private/ are pre-created with mode 0600.
+UMask=0022
+MemoryMax=1G
+TasksMax=4096
+
+[Install]
+WantedBy=multi-user.target

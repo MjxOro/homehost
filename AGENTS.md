@@ -8,7 +8,7 @@ Read this before touching the repo. Violations get reverted.
 
 ## Overview
 
-Self-hosted VM/container hosting portal: Fastify + Effect control plane, React SPA, a host-side Go worker that provisions Incus instances (native Incus API) with v6 addresses and Cloudflare DNS, and a Go SSH gateway that routes `ssh <box>@ssh.<base>` to boxes from any network.
+Self-hosted VM/container hosting portal: Fastify + Effect control plane, React SPA, a Go worker that provisions Incus (default, native Incus API) or Proxmox VE (`WORKER_PROVIDER=proxmox`, HTTPS PVE API) instances via `worker.Runtime` with v6 addresses and Cloudflare DNS, and a Go SSH gateway that routes `ssh <box>@ssh.<base>` to boxes from any network.
 
 ## Structure
 
@@ -16,14 +16,14 @@ Self-hosted VM/container hosting portal: Fastify + Effect control plane, React S
 homehost/
 ├── apps/api/          # control plane; routes in src/app.ts (OAuth in src/auth/oauth.ts), domain in src/domain, SQL in migrations/
 ├── apps/web/          # SPA (TanStack Router/Query, Tailwind v4)
-├── apps/worker/       # Go provisioning loop; binary built from the checkout, run by host systemd (dev stack: image)
+├── apps/worker/       # Go provisioning loop (Incus default + Proxmox VE via WORKER_PROVIDER=proxmox); binary built from checkout, run by systemd (dev stack: image)
 ├── apps/sshgw/        # SSH gateway (Go): username-routed bastion, rate limits/bans, metadata-only tracking; host systemd unit `homehost-sshgw`
 ├── apps/cli/          # `homehost` Go CLI (stdlib only) for agent access tokens; `bun run cli:build`, `bun run test:cli`; released by tag `cli-vX.Y.Z`, installed via the panel's `/install.sh`
 ├── packages/shared/   # @homehost/shared cross-process contract; no build step, consumed from src
 ├── packages/sites/    # @homehost/sites: JSON site spec -> static site, LLM generation via OpenRouter
 ├── packages/bench/    # homehost-bench replay-cached grading harness for sites generation (README covers it)
-├── infra/             # dev/prod/traefik compose, host Incus prep + baked plan images, worker unit; private/ is gitignored
-├── docs/              # design notes (networking, ledger, concierge, recipes, agent access, roadmap)
+├── infra/             # dev/prod/traefik compose, host/ (Incus) + proxmox/ (PVE setup/templates/check), worker units; private/ is gitignored
+├── docs/              # design notes (networking, proxmox, ledger, concierge, recipes, agent access, roadmap)
 ├── scripts/test-reset.ts  # clean-room instance/request/DNS wipe
 └── .github/workflows/ # ci.yml (typecheck+unit, worker contract freshness, integration + Go tests on pg service, gitleaks, images), deploy.yml, cli-release.yml (on `cli-v*` tags)
 ```
@@ -39,11 +39,12 @@ Child guides: `apps/api/AGENTS.md`, `apps/web/AGENTS.md`, `apps/worker/AGENTS.md
 | Schema change | `apps/api/migrations/` | runner `apps/api/src/db/migrate.ts` |
 | Shared API types / plans | `packages/shared/src/control-plane.ts`, `plans.ts` | contract for api + web; worker reads it via generated `apps/worker/internal/contract/contract.json` |
 | Web data fetching | `apps/web/src/lib/api.ts`, `lib/query.ts` | entry `src/main.tsx` -> `router.tsx` |
-| Provisioning behaviour | `apps/worker/internal/worker/jobs.go` | Incus adapter `internal/incus`; prod unit `infra/worker/homehost-worker.service` |
+| Provisioning behaviour | `apps/worker/internal/worker/jobs.go` | `worker.Runtime` (`internal/worker/ports.go`): Incus `internal/incus` (default) + Proxmox `internal/proxmox` (`WORKER_PROVIDER=proxmox`); units `infra/worker/homehost-worker{,.proxmox}.service` |
+| Proxmox VE backend | `apps/worker/internal/proxmox/`, `infra/proxmox/` | `WORKER_PROVIDER=proxmox`; PVE setup, templates, check, control-plane net; spec `docs/proxmox.md` |
 | SSH gateway (routing, auth, limits, tracking) | `apps/sshgw/internal/{gateway,routes,policy,audit}` | spec `docs/ssh-gateway.md`; unit `infra/sshgw/homehost-sshgw.service`; box side `apps/worker/internal/worker/access.go` + `sshreconcile.go` |
 | Agent access (tokens, MCP, `homehost`) | `apps/api/src/agent-access.ts`, `apps/worker/internal/worker/execs.go`, `apps/cli` | spec `docs/agent-access.md`; exec queue `machine_execs` |
 | Site generation | `packages/sites/src/index.ts`, `cli.ts` | graded by `packages/bench/src/cli.ts` |
-| Plan images (what boxes boot from) | `infra/host/build-images.sh` | aliases in `plans.ts`; weekly `homehost-images.timer` |
+| Plan images / templates | `infra/host/build-images.sh`, `infra/proxmox/build-templates.sh` | Incus aliases in `plans.ts` (`homehost-images.timer`); Proxmox templates `9001..9004` (`homehost-proxmox-templates.timer`) |
 | Ports / compose stacks | `infra/` | |
 
 ## Code map
@@ -59,11 +60,12 @@ Child guides: `apps/api/AGENTS.md`, `apps/web/AGENTS.md`, `apps/worker/AGENTS.md
 | `queryKeys` / `queryClient` / `useSession` | TanStack Query | apps/web/src/lib/query.ts | most routes | server state |
 | `api` / `ApiError` | method object / class | apps/web/src/lib/api.ts | all web data code | fetch wrapper |
 | `leaseJob` / `handle` | Go func | apps/worker/internal/worker/{store,jobs}.go | `Worker.Run` loop | job execution |
+| `Runtime` | Go interface | apps/worker/internal/worker/ports.go | `internal/incus`, `internal/proxmox` | compute runtime contract (`incus` default, `proxmox`) |
 | `renderSite` / `validateSpec` / `generateSite` | fn | packages/sites/src/index.ts | bench + tests | sites pipeline |
 
 ## Stack
 
-- Runtime `bun`, language TypeScript (worker: Go), auth GitHub OAuth, DB Postgres 17, edge Traefik, containers Incus.
+- Runtime `bun`, language TypeScript (worker: Go), auth GitHub OAuth, DB Postgres 17, edge Traefik, compute Incus (default) or Proxmox VE.
 - Packages: `apps/api` (Fastify control plane), `apps/web` (React + Vite + Tailwind), `apps/worker` (Go module, systemd unit on the host), `packages/shared` (`@homehost/shared`), `packages/sites`, `packages/bench`.
 - `tsconfig.base.json` is `strict` everywhere; only `apps/web` adds `noUncheckedIndexedAccess`.
 - No new dependencies without asking. Tailwind only for styling.
@@ -79,7 +81,7 @@ Child guides: `apps/api/AGENTS.md`, `apps/web/AGENTS.md`, `apps/worker/AGENTS.md
 - `bun run test:worker` — `go vet` + `go test` for the worker; DB suites run when `TEST_DATABASE_URL` is set.
 - `bun run test:sshgw` — `go vet` + `go test -race` for the SSH gateway; DB suites run when `TEST_DATABASE_URL` is set.
 - `bun run bench:provision [--env prod|dev] [--days N] [--recent N] [--json]` — read-only provisioning benchmark: build time per plan, per-phase p50/p90 from `provision_jobs.timings`, recipe setup steps, recent builds, failure rate.
-- Also: `dev:check`, `dev:migrate`, `host:check`, `host:setup`, `prod:build|up|down|logs|deploy`, `worker`, `bench`, `test:reset`, `format`, `format:check`.
+- Also: `dev:check`, `dev:migrate`, `host:check`, `host:setup`, `proxmox:check`, `proxmox:setup`, `prod:build|up|down|logs|deploy`, `worker`, `bench`, `test:reset`, `format`, `format:check`.
 
 ## Live vs showcase
 
