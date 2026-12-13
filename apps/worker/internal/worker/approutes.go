@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -76,19 +75,19 @@ func (w *Worker) loadAppRoutes(ctx context.Context) ([]appRoute, error) {
 		if err := rows.Scan(&rt.serviceID, &rt.hostname, &rt.port, &ip, &domainIDs, &domainHs); err != nil {
 			return nil, err
 		}
-		addr, perr := netip.ParseAddr(ip)
+		cleanIP, ipOK := w.checkTenantIPv4(ip)
 		switch {
 		case !validAppHostname(rt.hostname):
 			w.log.Printf("app routes: skip service %s: invalid hostname", rt.serviceID)
 			continue
-		case perr != nil || !addr.Is4():
+		case !ipOK:
 			w.log.Printf("app routes: skip service %s: invalid ipv4", rt.serviceID)
 			continue
 		case rt.port < 1 || rt.port > 65535:
 			w.log.Printf("app routes: skip service %s: invalid port", rt.serviceID)
 			continue
 		}
-		rt.ipv4 = addr.String()
+		rt.ipv4 = cleanIP
 		for i, h := range domainHs {
 			if !validAppHostname(h) {
 				w.log.Printf("app routes: skip domain %s: invalid hostname", domainIDs[i])

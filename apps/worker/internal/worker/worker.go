@@ -52,6 +52,10 @@ type Config struct {
 	// Proxmox LXC exec) included in root.keys so the SSH baseline never
 	// locks the worker out.
 	WorkerKey GatewayKey
+	// TenantCIDR, when valid, restricts Traefik backend IPv4 addresses
+	// (app routes and desktop routes) to this prefix. Zero means unrestricted
+	// (still rejecting loopback, link-local, unspecified, and GatewaySourceIP).
+	TenantCIDR netip.Prefix
 }
 
 // Worker runs jobs one at a time.
@@ -229,6 +233,33 @@ func (w *Worker) envMatches(subdomain string) bool {
 		return true
 	}
 	return subdomain == w.cfg.BaseDomain || strings.HasSuffix(subdomain, "."+w.cfg.BaseDomain)
+}
+
+// validTenantIPv4 parses ip as a plain IPv4 address suitable for a tenant
+// backend: never loopback, link-local, or unspecified, and inside cidr when
+// cidr is valid.
+func validTenantIPv4(cidr netip.Prefix, ip string) (string, bool) {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.Is4() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
+		return "", false
+	}
+	if cidr.IsValid() && !cidr.Contains(addr) {
+		return "", false
+	}
+	return addr.String(), true
+}
+
+// checkTenantIPv4 enforces validTenantIPv4 against TenantCIDR and also
+// excludes GatewaySourceIP when set to a valid IPv4 address.
+func (w *Worker) checkTenantIPv4(ip string) (string, bool) {
+	clean, ok := validTenantIPv4(w.cfg.TenantCIDR, ip)
+	if !ok {
+		return "", false
+	}
+	if gw := w.cfg.GatewaySourceIP.Unmap(); gw.IsValid() && gw.Is4() && clean == gw.String() {
+		return "", false
+	}
+	return clean, true
 }
 
 // Env placement: dev rows (subdomain under dev.homehost.risktozero.sh, the

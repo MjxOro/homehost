@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -198,5 +199,41 @@ func TestSyncAppRoutesRemovesFileWhenEmptyAndSkipsUnchangedWrites(t *testing.T) 
 	}
 	if err := w.syncAppRoutes(ctx); err != nil {
 		t.Fatalf("second empty sync: %v", err)
+	}
+}
+
+func TestSyncAppRoutesEnforcesTenantCIDRAndExcludesGateway(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	w := New(Config{
+		Env:             "test",
+		BaseDomain:      appTestBase,
+		RoutesDir:       dir,
+		TenantCIDR:      netip.MustParsePrefix("10.20.0.0/24"),
+		GatewaySourceIP: netip.MustParseAddr("10.20.0.1"),
+	}, db, nil, nil, log.New(io.Discard, "", 0))
+
+	okBox := appBox(t, db, "10.20.0.42")
+	okID, _ := appService(t, db, okBox, "web", new(8080))
+	gwID, _ := appService(t, db, appBox(t, db, "10.20.0.1"), "gw", new(8080))
+	outID, _ := appService(t, db, appBox(t, db, "10.99.0.5"), "out", new(8080))
+	loID, _ := appService(t, db, appBox(t, db, "127.0.0.1"), "lo", new(8080))
+	llID, _ := appService(t, db, appBox(t, db, "169.254.169.254"), "ll", new(8080))
+
+	if err := w.syncAppRoutes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readRoutes(t, dir)
+	if !ok {
+		t.Fatal("routes file not written")
+	}
+	if !strings.Contains(got, "app-"+okID+":") || !strings.Contains(got, "http://10.20.0.42:8080") {
+		t.Fatalf("expected in-CIDR service missing:\n%s", got)
+	}
+	for _, absent := range []string{gwID, outID, loID, llID, "10.20.0.1", "10.99.0.5", "127.0.0.1", "169.254.169.254"} {
+		if strings.Contains(got, absent) {
+			t.Errorf("routes must not contain %q:\n%s", absent, got)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -108,6 +109,17 @@ func (w *Worker) setSSHHostKeys(ctx context.Context, requestID, hostKeys, gatewa
 		SET ssh_host_keys = $2, ssh_gateway_key = NULLIF($3::text, ''), updated_at = now()
 		WHERE id = $1
 	`, requestID, hostKeys, gatewayFP)
+	return err
+}
+
+// clearSSHHostKeys drops any previously captured host keys and gateway key
+// marker so a relaunch or retry never pins stale keys from a prior instance.
+func (w *Worker) clearSSHHostKeys(ctx context.Context, requestID string) error {
+	_, err := w.db.Exec(ctx, `
+		UPDATE server_requests
+		SET ssh_host_keys = NULL, ssh_gateway_key = NULL, updated_at = now()
+		WHERE id = $1
+	`, requestID)
 	return err
 }
 
@@ -322,21 +334,37 @@ func (w *Worker) setSetup(ctx context.Context, requestID, status string, step, c
 	return err
 }
 
-// LookupSSHHostKeys returns a HostKeyLookup backed by server_requests. It
-// returns "" when no active row exists for the instance or its host keys have
-// not been captured yet.
+func ownerFromProject(project string) (string, bool) {
+	if owner, ok := strings.CutPrefix(project, "tenant-dev-"); ok {
+		return owner, owner != ""
+	}
+	if owner, ok := strings.CutPrefix(project, "tenant-"); ok {
+		return owner, owner != ""
+	}
+	return "", false
+}
+
+// LookupSSHHostKeys returns a HostKeyLookup backed by server_requests, scoped
+// to both baseDomain and the tenant owner encoded in project. It returns ""
+// when no active row exists for the instance or its host keys have not been
+// captured yet, and fails closed on an invalid project name.
 func LookupSSHHostKeys(db *pgxpool.Pool, baseDomain string) HostKeyLookup {
-	return func(ctx context.Context, _, name string) (string, error) {
+	return func(ctx context.Context, project, name string) (string, error) {
+		ownerID, ok := ownerFromProject(project)
+		if !ok {
+			return "", errors.New("invalid project")
+		}
 		var keys *string
 		err := db.QueryRow(ctx, `
 			SELECT r.ssh_host_keys
 			FROM server_requests r
 			WHERE r.instance_name = $2
+				AND r.owner_id = $3
 				AND r.status NOT IN ('deleted', 'rejected')
 				AND `+envScope+`
 			ORDER BY r.updated_at DESC
 			LIMIT 1
-		`, baseDomain, name).Scan(&keys)
+		`, baseDomain, name, ownerID).Scan(&keys)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", nil
 		}

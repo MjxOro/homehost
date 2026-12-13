@@ -45,6 +45,9 @@ func TestProvisionFailsAtOnceWhenBakedImageMissing(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()
 	o := fixture(t, db, "approved", nil)
+	if _, err := db.Exec(ctx, `UPDATE server_requests SET ssh_host_keys = 'ssh-ed25519 STALE', ssh_gateway_key = 'SHA256:stale' WHERE id = $1`, o.requestID); err != nil {
+		t.Fatal(err)
+	}
 	w := New(Config{ProvisionAttempts: 5, RoutesDir: os.TempDir()}, db, imageMissingRuntime{}, nil, log.New(io.Discard, "", 0))
 	j := &job{requestID: o.requestID, action: "provision", attempts: 1}
 	if err := db.QueryRow(ctx, `INSERT INTO provision_jobs (request_id, action, status, attempts)
@@ -55,18 +58,25 @@ func TestProvisionFailsAtOnceWhenBakedImageMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var status, lastError, requestStatus string
+	var hostKeys, gatewayKey *string
 	if err := db.QueryRow(ctx, `SELECT status, last_error FROM provision_jobs WHERE id = $1`, j.id).Scan(&status, &lastError); err != nil {
 		t.Fatal(err)
 	}
 	if status != "failed" || !strings.Contains(lastError, "homehost/ubuntu-24.04/container missing") {
 		t.Fatalf("job = %s %q, want failed on the first attempt naming the image", status, lastError)
 	}
-	if err := db.QueryRow(ctx, `SELECT status FROM server_requests WHERE id = $1`, o.requestID).Scan(&requestStatus); err != nil {
+	if err := db.QueryRow(ctx, `SELECT status, ssh_host_keys, ssh_gateway_key FROM server_requests WHERE id = $1`, o.requestID).Scan(&requestStatus, &hostKeys, &gatewayKey); err != nil {
 		t.Fatal(err)
 	}
-	if requestStatus != "approved" {
-		t.Fatalf("request status = %s, want approved", requestStatus)
+	if requestStatus != "approved" || hostKeys != nil || gatewayKey != nil {
+		t.Fatalf("request = %s keys=%v gw=%v, want approved with cleared ssh keys", requestStatus, hostKeys, gatewayKey)
 	}
+}
+
+type writtenFile struct {
+	path    string
+	content []byte
+	mode    int
 }
 
 // bootingRuntime launches every box straight to Running at a private IPv4
@@ -76,10 +86,12 @@ type bootingRuntime struct {
 	Runtime
 	caps          Capabilities
 	hostKeyOutput string
+	onLaunch      func()
 
 	mu      sync.Mutex
 	spec    LaunchSpec
 	scripts []string
+	files   []writtenFile
 }
 
 func (f *bootingRuntime) Capabilities() Capabilities {
@@ -94,6 +106,9 @@ func (*bootingRuntime) EnsureProject(context.Context, string) error { return nil
 func (*bootingRuntime) Delete(context.Context, string, string) error { return ErrNotFound }
 
 func (f *bootingRuntime) Launch(_ context.Context, _, _ string, spec LaunchSpec) error {
+	if f.onLaunch != nil {
+		f.onLaunch()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.spec = spec
@@ -110,6 +125,13 @@ func (f *bootingRuntime) Exec(_ context.Context, _, _ string, argv []string, _ t
 	f.scripts = append(f.scripts, argv[len(argv)-1])
 	code := 0
 	return ExecResult{ExitCode: &code, Output: "Generating keys\n" + hostKeysMarker + "\n" + f.hostKeyOutput}
+}
+
+func (f *bootingRuntime) WriteFile(_ context.Context, _, _, path string, content []byte, mode int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.files = append(f.files, writtenFile{path: path, content: slices.Clone(content), mode: mode})
+	return nil
 }
 
 func TestProvisionStoresSSHAccess(t *testing.T) {
@@ -227,14 +249,27 @@ func TestProvisionProxmoxStyleRuntime(t *testing.T) {
 
 	t.Run("desktop vm", func(t *testing.T) {
 		o := fixture(t, db, "approved", nil)
-		if _, err := db.Exec(ctx, `UPDATE server_requests SET plan_id = 'desktop-ubuntu', ssh_pubkey = $2 WHERE id = $1`, o.requestID, ownerKey); err != nil {
+		if _, err := db.Exec(ctx, `UPDATE server_requests SET plan_id = 'desktop-ubuntu', ssh_pubkey = $2, ssh_host_keys = 'ssh-ed25519 STALE', ssh_gateway_key = 'SHA256:stale' WHERE id = $1`, o.requestID, ownerKey); err != nil {
 			t.Fatal(err)
 		}
 		routesDir := t.TempDir()
-		fake := &bootingRuntime{caps: proxmoxCaps, hostKeyOutput: keyLine(hostKey) + " root@box\n"}
+		var keysClearedBeforeLaunch bool
+		fake := &bootingRuntime{
+			caps:          proxmoxCaps,
+			hostKeyOutput: keyLine(hostKey) + " root@box\n",
+			onLaunch: func() {
+				var hk, gk *string
+				if err := db.QueryRow(ctx, `SELECT ssh_host_keys, ssh_gateway_key FROM server_requests WHERE id = $1`, o.requestID).Scan(&hk, &gk); err != nil {
+					t.Errorf("check keys before launch: %v", err)
+					return
+				}
+				keysClearedBeforeLaunch = hk == nil && gk == nil
+			},
+		}
 		w := New(Config{
 			ProvisionAttempts: 5, RoutesDir: routesDir, BootTimeout: 5 * time.Second, ReadyTimeout: time.Second,
 			IPv6Prefix: prefix, GatewayKey: gw, GatewaySourceIP: netip.MustParseAddr("10.0.0.1"), WorkerKey: wk,
+			TenantCIDR: netip.MustParsePrefix("10.0.0.0/24"),
 		}, db, fake, nil, log.New(io.Discard, "", 0))
 		var probed []string
 		w.probeTCP = func(_ context.Context, host string, port int) bool {
@@ -261,6 +296,9 @@ func TestProvisionProxmoxStyleRuntime(t *testing.T) {
 		if jobStatus != "done" || status != "running" {
 			t.Fatalf("job %s (%v), request %s; want done, running", jobStatus, deref(lastError), status)
 		}
+		if !keysClearedBeforeLaunch {
+			t.Fatal("stale ssh_host_keys/ssh_gateway_key were not cleared before Launch")
+		}
 		wantIPv6 := contract.Ipv6ForInstance(prefix, o.requestID)
 		if wantIPv6 == "" {
 			t.Fatalf("Ipv6ForInstance(%q, %q) returned empty address", prefix, o.requestID)
@@ -277,14 +315,24 @@ func TestProvisionProxmoxStyleRuntime(t *testing.T) {
 		if !fake.spec.VM || fake.spec.Nesting || fake.spec.SSHPubkey != ownerKey || fake.spec.IPv6 != wantIPv6 || fake.spec.IPv6Gateway != gatewayOf(prefix) {
 			t.Fatalf("proxmox VM spec = %+v", fake.spec)
 		}
+		if len(fake.files) != 1 || fake.files[0].path != desktopPasswordFile || fake.files[0].mode != 0o600 ||
+			string(fake.files[0].content) != *desktopPass+"\n"+*desktopPass+"\n" {
+			t.Fatalf("desktop password file write = %+v, want path %q mode 0600 with password twice", fake.files, desktopPasswordFile)
+		}
 		if len(fake.scripts) != 2 {
 			t.Fatalf("expected 2 guest scripts (desktop bootstrap + ssh baseline), got %d", len(fake.scripts))
 		}
-		if !strings.Contains(fake.scripts[0], desktopService) || !strings.Contains(fake.scripts[0], "kasmvncpasswd") {
+		if !strings.Contains(fake.scripts[0], desktopService) || !strings.Contains(fake.scripts[0], "kasmvncpasswd") || !strings.Contains(fake.scripts[0], desktopPasswordFile) {
 			t.Fatalf("first script is not desktop bootstrap:\n%s", fake.scripts[0])
 		}
-		if strings.Contains(fake.scripts[0], *desktopPass) {
-			t.Fatal("desktop password appeared raw in desktop bootstrap script")
+		for _, leaked := range []string{
+			*desktopPass,
+			base64.StdEncoding.EncodeToString([]byte(*desktopPass)),
+			base64.StdEncoding.EncodeToString([]byte(*desktopPass + "\n" + *desktopPass + "\n")),
+		} {
+			if strings.Contains(fake.scripts[0], leaked) {
+				t.Fatal("desktop password leaked into desktop bootstrap script argv")
+			}
 		}
 		if fake.scripts[1] != w.sshBaseline {
 			t.Fatal("second script is not ssh baseline")
@@ -329,8 +377,15 @@ func TestProvisionProxmoxStyleRuntime(t *testing.T) {
 			IPv6Prefix: prefix, GatewayKey: gw, GatewaySourceIP: netip.MustParseAddr("10.0.0.1"), WorkerKey: wk,
 		}, db, fake, nil, log.New(io.Discard, "", 0))
 		var probed []string
+		scriptsAtFirstIPv4Probe := -1
 		w.probeTCP = func(_ context.Context, host string, port int) bool {
-			probed = append(probed, net.JoinHostPort(host, strconv.Itoa(port)))
+			target := net.JoinHostPort(host, strconv.Itoa(port))
+			probed = append(probed, target)
+			if target == "10.0.0.9:22" && scriptsAtFirstIPv4Probe < 0 {
+				fake.mu.Lock()
+				scriptsAtFirstIPv4Probe = len(fake.scripts)
+				fake.mu.Unlock()
+			}
 			return true
 		}
 		j := &job{requestID: o.requestID, action: "provision", attempts: 1, timer: newPhaseTimer(0)}
@@ -361,6 +416,9 @@ func TestProvisionProxmoxStyleRuntime(t *testing.T) {
 		}
 		if fake.spec.VM || !fake.spec.Nesting || fake.spec.IPv6 != wantIPv6 || fake.spec.IPv6Gateway != gatewayOf(prefix) {
 			t.Fatalf("proxmox container spec = %+v", fake.spec)
+		}
+		if scriptsAtFirstIPv4Probe != 0 {
+			t.Fatalf("managed container must probe IPv4:22 before first exec (scripts run before probe = %d)", scriptsAtFirstIPv4Probe)
 		}
 		if !slices.Contains(probed, net.JoinHostPort(wantIPv6, "22")) {
 			t.Fatalf("probed %v, want IPv6 %s:22", probed, wantIPv6)

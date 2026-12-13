@@ -339,6 +339,12 @@ type tailBuffer struct {
 func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.limit <= 0 {
+		if len(p) > 0 {
+			t.truncated = true
+		}
+		return len(p), nil
+	}
 	t.buf = append(t.buf, p...)
 	if over := len(t.buf) - t.limit; over > 0 {
 		t.buf = slices.Clone(t.buf[over:])

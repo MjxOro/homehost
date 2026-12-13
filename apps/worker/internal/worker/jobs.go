@@ -112,6 +112,9 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 	}
 	// Idempotent launch: a crashed earlier attempt may have left a partial instance.
 	_ = w.runtime.Delete(ctx, project, name)
+	if err := w.clearSSHHostKeys(ctx, req.id); err != nil {
+		return err
+	}
 
 	caps := w.runtime.Capabilities()
 	isVM := plan.Kind == "vm"
@@ -202,11 +205,22 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 	j.timer.mark("boot")
 	if !isVM {
 		// A nonzero guest exit fails the attempt so the attempts-capped
-		// requeue covers apt flakes. When the hypervisor does not manage
-		// container IPv6, apply the static v6 in-guest.
+		// requeue covers apt flakes. When the hypervisor manages container
+		// networking (e.g. Proxmox LXC over SSH), wait for sshd on the guest
+		// IPv4 before dialing so first-boot host-key generation finishes
+		// binding :22 first.
 		scriptIPv6 := ipv6
 		if caps.ContainerNetworkManaged {
 			scriptIPv6 = ""
+			err := pollChecks(ctx, []readinessCheck{{
+				failure: fmt.Sprintf("container sshd not reachable at %s:22", ipv4),
+				run: func(ctx context.Context) (bool, error) {
+					return w.probeTCP(ctx, ipv4, 22), nil
+				},
+			}}, w.cfg.ReadyTimeout, 2*time.Second)
+			if err != nil {
+				return err
+			}
 		}
 		script := containerSSHScript(deref(req.sshPubkey), scriptIPv6, w.cfg.IPv6Prefix, w.sshBaseline)
 		if _, err := w.runGuestScript(ctx, project, name, "sshd setup", script, 5*time.Minute); err != nil {
@@ -214,7 +228,16 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 		}
 		j.timer.mark("container_ssh")
 	} else if bakeDesktop && !caps.CloudInitUserData {
-		script := desktopBootstrapScript(*desktop, desktop.User, *desktopPassword)
+		script, err := desktopBootstrapScript(*desktop, desktop.User, desktopPasswordFile)
+		if err != nil {
+			return err
+		}
+		pwCtx, pwCancel := context.WithTimeout(ctx, time.Minute)
+		pwErr := w.runtime.WriteFile(pwCtx, project, name, desktopPasswordFile, []byte(*desktopPassword+"\n"+*desktopPassword+"\n"), 0o600)
+		pwCancel()
+		if pwErr != nil {
+			return fmt.Errorf("write desktop password file: %w", pwErr)
+		}
 		if _, err := w.runGuestScript(ctx, project, name, "desktop bootstrap", script, 5*time.Minute); err != nil {
 			return err
 		}
@@ -293,6 +316,9 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 // retry path survive.
 func (w *Worker) failProvision(ctx context.Context, req *request, j *job, message string) error {
 	if err := w.setRequest(ctx, req.id, "approved", req.instanceName, nil); err != nil {
+		return err
+	}
+	if err := w.clearSSHHostKeys(ctx, req.id); err != nil {
 		return err
 	}
 	if err := w.emit(ctx, req.id, workerActor, "provision_failed", req.name, &message); err != nil {

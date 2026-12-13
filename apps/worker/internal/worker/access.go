@@ -138,8 +138,8 @@ const (
 // never break quoting.
 func sshBaselineScript(gateway GatewayKey, sourceIP netip.Addr, extraKeys ...GatewayKey) string {
 	verifyAddr := verifyAddrDefault
-	if sourceIP.IsValid() {
-		verifyAddr = sourceIP.String()
+	if src := sourceIP.Unmap(); src.IsValid() && src.Zone() == "" {
+		verifyAddr = src.String()
 	}
 	var keys strings.Builder
 	if gateway.Line != "" {
@@ -168,7 +168,7 @@ func sshBaselineScript(gateway GatewayKey, sourceIP netip.Addr, extraKeys ...Gat
 		"chmod 0644 " + gatewayKeysPath + ".tmp\n" +
 		"mv -f " + gatewayKeysPath + ".tmp " + gatewayKeysPath + "\n" +
 		"sshd -t\n" +
-		"sshd -T -C user=root,host=gw,addr=" + verifyAddr + " | grep -qx 'passwordauthentication no'\n" +
+		"sshd -T -C 'user=root,host=gw,addr=" + verifyAddr + "' | grep -qx 'passwordauthentication no'\n" +
 		"if systemctl cat ssh.service >/dev/null 2>&1; then unit=ssh; else unit=sshd; fi\n" +
 		"systemctl reload-or-restart \"$unit\"\n" +
 		"echo " + hostKeysMarker + "\n" +

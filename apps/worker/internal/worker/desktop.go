@@ -30,12 +30,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/MjxOro/homehost/apps/worker/internal/contract"
 )
 
-const desktopService = "kasmvnc-desktop.service"
+const (
+	desktopService      = "kasmvnc-desktop.service"
+	desktopPasswordFile = "/run/homehost-kasm.pw"
+)
+
+var validUsernameRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
 
 // omarchyPackages is the pacman base for the omarchy bake (behind the
 // fail-closed gate). The Hyprland stack belongs to the Omarchy installer;
@@ -120,7 +126,10 @@ func kasmvncpasswdCmd(u, password string) string {
 // target writes headless from a 2-line pipe (proven on desk2); the
 // pre-created write user silences the permission picker at first start.
 func desktopRunCommands(username, password string) []string {
-	u := username
+	return desktopRunCommandsWithPasswd(username, kasmvncpasswdCmd(username, password))
+}
+
+func desktopRunCommandsWithPasswd(u, passwdCmd string) []string {
 	return []string{
 		"id " + u + " || useradd -m -s /bin/bash " + u,
 		"chown -R " + u + ":" + u + " /home/" + u + " || true",
@@ -128,24 +137,35 @@ func desktopRunCommands(username, password string) []string {
 		"usermod -a -G ssl-cert " + u,
 		"make-ssl-cert generate-default-snakeoil --force-overwrite",
 		"mkdir -p /home/" + u + "/.vnc && chown " + u + ":" + u + " /home/" + u + "/.vnc",
-		kasmvncpasswdCmd(u, password),
+		passwdCmd,
 		"chown " + u + ":" + u + " /home/" + u + "/.vnc/xstartup && chmod 0755 /home/" + u + "/.vnc/xstartup",
 		"systemctl daemon-reload && systemctl enable --now " + desktopService,
 	}
 }
 
 // desktopBootstrapScript is the idempotent `sh -euc` script for providers
-// where Capabilities().CloudInitUserData is false (e.g. Proxmox VMs). It
-// ensures the IPv4 apt config, creates the desktop user and ~/.vnc, writes
-// xstartup and the KasmVNC systemd unit from base64, then runs
-// desktopRunCommands.
-func desktopBootstrapScript(desktop contract.DesktopConfig, username, password string) string {
+// where Capabilities().CloudInitUserData is false (e.g. Proxmox VMs). The
+// desktop password is delivered out of band via WriteFile to pwFilePath (mode
+// 0600) so it never appears in guest argv; the script traps EXIT to remove
+// pwFilePath on every exit path.
+func desktopBootstrapScript(desktop contract.DesktopConfig, username, pwFilePath string) (string, error) {
+	if !validUsernameRe.MatchString(username) {
+		return "", fmt.Errorf("desktop bootstrap: invalid username %q", username)
+	}
+	if !strings.HasPrefix(pwFilePath, "/") || strings.ContainsAny(pwFilePath, "'\n\r\x00") {
+		return "", errors.New("desktop bootstrap: invalid password file path")
+	}
 	u := username
 	xstartupB64 := base64.StdEncoding.EncodeToString([]byte(desktopXstartup()))
 	unitB64 := base64.StdEncoding.EncodeToString([]byte(desktopSystemdUnit(desktop)))
+	passwdCmd := `[ -f "$pwfile" ] && cat -- "$pwfile" | sudo -u ` + u +
+		" -H kasmvncpasswd -u " + u + " -w /home/" + u + "/.kasmpasswd && rm -f -- \"$pwfile\" && chown " + u + ":" + u +
+		" /home/" + u + "/.kasmpasswd && chmod 0600 /home/" + u + "/.kasmpasswd"
 
 	var b strings.Builder
 	b.WriteString("umask 022\n")
+	b.WriteString("pwfile='" + pwFilePath + "'\n")
+	b.WriteString("trap 'rm -f -- \"$pwfile\"' EXIT\n")
 	b.WriteString("mkdir -p /etc/apt/apt.conf.d /etc/logrotate.d /etc/systemd/system\n")
 	b.WriteString(`printf '%s\n' 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99-homehost-force-ipv4` + "\n")
 	b.WriteString("id " + u + " >/dev/null 2>&1 || useradd -m -s /bin/bash " + u + "\n")
@@ -154,11 +174,11 @@ func desktopBootstrapScript(desktop contract.DesktopConfig, username, password s
 	b.WriteString("chmod 0755 /home/" + u + "/.vnc/xstartup\n")
 	b.WriteString("printf '%s' '" + unitB64 + "' | base64 -d > /etc/systemd/system/" + desktopService + "\n")
 	b.WriteString("chmod 0644 /etc/systemd/system/" + desktopService + "\n")
-	for _, cmd := range desktopRunCommands(u, password) {
+	for _, cmd := range desktopRunCommandsWithPasswd(u, passwdCmd) {
 		b.WriteString(cmd)
 		b.WriteByte('\n')
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 // omarchyRunCommands mirrors desktopRunCommands for the omarchy bake
@@ -200,6 +220,9 @@ func indentBlock(body string, spaces int) string {
 // template drift fails the job closed instead of launching a headless box
 // on a desktop plan.
 func appendDesktopToUserData(base string, desktop contract.DesktopConfig, username, password string) (string, error) {
+	if !validUsernameRe.MatchString(username) {
+		return "", fmt.Errorf("desktop bake: invalid username %q", username)
+	}
 	const filesAnchor = "runcmd:\n"
 	if !strings.Contains(base, filesAnchor) {
 		return "", errors.New("desktop bake: runcmd anchor missing in user-data")
@@ -292,13 +315,22 @@ func buildDesktopRouteYaml(spec desktopRoute) string {
 `
 }
 
-// writeDesktopRoute writes the route file; Traefik watches the dir.
+// writeDesktopRoute validates the route inputs and writes the route file
+// atomically; Traefik watches the dir.
 func (w *Worker) writeDesktopRoute(spec desktopRoute) error {
-	if err := os.MkdirAll(w.cfg.RoutesDir, 0o755); err != nil {
-		return err
+	if !validAppHostname(spec.desktopHostname) {
+		return fmt.Errorf("desktop route %s: invalid hostname", spec.instanceName)
 	}
+	host, ok := w.checkTenantIPv4(spec.backendHost)
+	if !ok {
+		return fmt.Errorf("desktop route %s: invalid tenant ipv4", spec.instanceName)
+	}
+	if spec.kasmPort < 1 || spec.kasmPort > 65535 {
+		return fmt.Errorf("desktop route %s: invalid port %d", spec.instanceName, spec.kasmPort)
+	}
+	spec.backendHost = host
 	file := filepath.Join(w.cfg.RoutesDir, desktopRouteFileName(spec.instanceName))
-	return os.WriteFile(file, []byte(buildDesktopRouteYaml(spec)), 0o644)
+	return writeFileAtomic(file, []byte(buildDesktopRouteYaml(spec)))
 }
 
 // removeDesktopRoute deletes the route file; a missing file is success.
