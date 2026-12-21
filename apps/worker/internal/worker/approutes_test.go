@@ -202,6 +202,94 @@ func TestSyncAppRoutesRemovesFileWhenEmptyAndSkipsUnchangedWrites(t *testing.T) 
 	}
 }
 
+func appWebBox(t *testing.T, db *pgxpool.Pool, o owner, hostname string, port int) {
+	t.Helper()
+	if _, err := db.Exec(context.Background(),
+		`UPDATE server_requests SET web_hostname = $2, web_port = $3 WHERE id = $1`,
+		o.requestID, hostname, port); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyncAppRoutesBoxWebRoutes(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	w := New(Config{Env: "test", BaseDomain: appTestBase, RoutesDir: dir}, db, nil, nil, log.New(io.Discard, "", 0))
+
+	good := appBox(t, db, "10.1.2.3")
+	appWebBox(t, db, good, "potluk-staging.lab.example.test", 8080)
+
+	stopped := appBox(t, db, "10.9.9.1")
+	appWebBox(t, db, stopped, "stopped.lab.example.test", 8080)
+	if _, err := db.Exec(ctx, `UPDATE server_requests SET status = 'stopped' WHERE id = $1`, stopped.requestID); err != nil {
+		t.Fatal(err)
+	}
+
+	noIP := appBox(t, db, "10.9.9.4")
+	appWebBox(t, db, noIP, "noip.lab.example.test", 8080)
+	if _, err := db.Exec(ctx, `UPDATE server_requests SET ipv4 = NULL WHERE id = $1`, noIP.requestID); err != nil {
+		t.Fatal(err)
+	}
+
+	suspended := appBox(t, db, "10.9.9.2")
+	appWebBox(t, db, suspended, "suspended.lab.example.test", 8080)
+	if _, err := db.Exec(ctx, `UPDATE users SET account_status = 'suspended' WHERE id = $1`, suspended.userID); err != nil {
+		t.Fatal(err)
+	}
+
+	operator := appBox(t, db, "10.8.8.8")
+	appWebBox(t, db, operator, "operator.lab.example.test", 4000)
+	if _, err := db.Exec(ctx, `UPDATE users SET account_status = 'suspended', role = 'operator' WHERE id = $1`, operator.userID); err != nil {
+		t.Fatal(err)
+	}
+
+	other := appBox(t, db, "10.9.9.3")
+	appWebBox(t, db, other, "other.other.example.test", 8080)
+	if _, err := db.Exec(ctx, `UPDATE server_requests SET subdomain = $2 WHERE id = $1`,
+		other.requestID, "ip-"+other.requestID+".other.example.test"); err != nil {
+		t.Fatal(err)
+	}
+
+	noPort := appBox(t, db, "10.9.9.5")
+	appWebBox(t, db, noPort, "noport.lab.example.test", 8080)
+	if _, err := db.Exec(ctx, `UPDATE server_requests SET web_port = NULL, web_hostname = NULL WHERE id = $1`, noPort.requestID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := w.syncAppRoutes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readRoutes(t, dir)
+	if !ok {
+		t.Fatal("routes file not written")
+	}
+	for _, want := range []string{
+		"box-" + good.requestID + ":",
+		"box-" + good.requestID + "-http:",
+		"Host(`potluk-staging.lab.example.test`)",
+		"http://10.1.2.3:8080",
+		"certResolver: letsencrypt\n",
+		"app-test-https-redirect",
+		"box-" + operator.requestID + ":",
+		"http://10.8.8.8:4000",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("routes missing %q:\n%s", want, got)
+		}
+	}
+	for _, absent := range []string{
+		stopped.requestID, noIP.requestID, suspended.requestID, other.requestID, noPort.requestID,
+		"stopped.lab.example.test", "noip.lab.example.test", "suspended.lab.example.test",
+		"other.other.example.test", "noport.lab.example.test",
+		"10.9.9.1", "10.9.9.2", "10.9.9.3", "10.9.9.4", "10.9.9.5",
+	} {
+		if strings.Contains(got, absent) {
+			t.Errorf("routes must not contain %q:\n%s", absent, got)
+		}
+	}
+}
+
 func TestSyncAppRoutesEnforcesTenantCIDRAndExcludesGateway(t *testing.T) {
 	db := testDB(t)
 	ctx := context.Background()

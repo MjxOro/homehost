@@ -128,11 +128,13 @@ import {
   verifyServiceDomain,
 } from "./domain/services.js";
 import { getGameConfig, putGameConfig } from "./domain/game-config.js";
+import { setBoxWeb } from "./domain/box-web.js";
 import {
   AddServiceDomainBody,
   CreateServiceBody,
   GameConfigBody,
   ServiceActionBody,
+  SetBoxWebBody,
   SetServiceEnvBody,
   SetServicePortBody,
 } from "@homehost/shared";
@@ -302,8 +304,7 @@ const AdminSshStatsQuery = z
 // Opaque keyset cursor for gateway sessions: base64url("<iso µs>|<uuid>").
 // The timestamp keeps microseconds; a millisecond cursor would skip rows.
 const SESSION_CURSOR_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
-const UUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function decodeSessionCursor(raw: string): SessionCursor | null {
   const decoded = Buffer.from(raw, "base64url").toString("utf8");
@@ -482,6 +483,14 @@ function toServerRequest(
     gameAddress: gameAddressOf(r),
     buildMs: r.buildMs,
     sshGateway: sshGatewayOf(r, sshGatewayHost),
+    web:
+      r.webHostname !== null && r.webPort !== null
+        ? {
+            hostname: r.webHostname,
+            port: r.webPort,
+            url: `https://${r.webHostname}`,
+          }
+        : null,
   };
 }
 
@@ -540,10 +549,16 @@ function sendServiceError(reply: FastifyReply, e: ServiceHttpError) {
     case "BoxNotFound":
       return sendErr(reply, 404, "not found", "not_found");
     case "NoGameConfig":
-      return sendErr(reply, 404, "this server has no editable settings", "no_config");
+      return sendErr(
+        reply,
+        404,
+        "this server has no editable settings",
+        "no_config",
+      );
     case "BoxConflict": {
       const copy: Record<typeof e.code, string> = {
-        service_exists: "a service with that name already exists on this server",
+        service_exists:
+          "a service with that name already exists on this server",
         service_limit: "this server already has 5 services",
         runtime_mismatch: "this server was not set up for that runtime",
         setup_not_done: "this server's setup has not finished",
@@ -554,23 +569,54 @@ function sendServiceError(reply: FastifyReply, e: ServiceHttpError) {
         no_port: "set a port for the service first",
         domain_exists: "you already added that domain",
         domain_limit: "you have reached the limit of custom domains",
+        web_hostname_taken: "that web address is already in use",
       };
       return sendErr(reply, 409, copy[e.code], e.code);
     }
     case "BoxInvalid":
       return sendErr(reply, 400, e.message, e.code);
     case "GuestFailed":
-      return sendErr(reply, 502, "the server could not complete that", "exec_failed");
+      return sendErr(
+        reply,
+        502,
+        "the server could not complete that",
+        "exec_failed",
+      );
     case "DnsUnavailable":
-      return sendErr(reply, 503, "could not look up DNS right now, try again shortly", "dns_unavailable");
+      return sendErr(
+        reply,
+        503,
+        "could not look up DNS right now, try again shortly",
+        "dns_unavailable",
+      );
     case "ExecBusy":
-      return sendErr(reply, 429, "too many operations in flight, try again shortly", "ops_busy");
+      return sendErr(
+        reply,
+        429,
+        "too many operations in flight, try again shortly",
+        "ops_busy",
+      );
     case "ExecFailed":
       return e.row.error === "machine_not_running"
-        ? sendErr(reply, 409, "the server is not running", "machine_not_running")
-        : sendErr(reply, 502, "the server could not complete that", "exec_failed");
+        ? sendErr(
+            reply,
+            409,
+            "the server is not running",
+            "machine_not_running",
+          )
+        : sendErr(
+            reply,
+            502,
+            "the server could not complete that",
+            "exec_failed",
+          );
     case "ExecTimeout":
-      return sendErr(reply, 504, "the server did not answer in time", "exec_timeout");
+      return sendErr(
+        reply,
+        504,
+        "the server did not answer in time",
+        "exec_timeout",
+      );
     case "DbFailure":
       throw e.cause;
     default: {
@@ -978,6 +1024,8 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
     requireJsonBody,
     waiter: execWaiter,
     version: env.buildSha ?? "dev",
+    baseDomain,
+    sshGatewayHost,
   });
 
   // Managed services and game settings: owner-only panel operations that run
@@ -1365,13 +1413,11 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       if (!params.success || !parsed.success)
         return sendErr(reply, 400, "Please send a short message.", "invalid");
       return agentResponse(reply, () =>
-        agentTurn(
-          db,
-          session.user,
-          params.data.id,
-          parsed.data.text,
-          { ...agentChat, waiter: execWaiter, sshGatewayHost },
-        ),
+        agentTurn(db, session.user, params.data.id, parsed.data.text, {
+          ...agentChat,
+          waiter: execWaiter,
+          sshGatewayHost,
+        }),
       );
     },
   );
@@ -1946,6 +1992,31 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
         onLeft: (e) => sendDomainError(reply, e),
         onRight: (row) => serializeRequest(row),
       });
+    },
+  );
+
+  app.put<{ Params: { id: string } }>(
+    "/api/requests/:id/web",
+    async (req, reply) => {
+      const session = await requireApprovedUser(req, reply);
+      if (!session) return;
+      if (!requireJsonBody(req, reply)) return;
+      const params = IdParams.safeParse(req.params);
+      if (!params.success)
+        return sendErr(reply, 400, zodMessage(params.error.issues), "invalid");
+      const parsed = SetBoxWebBody.safeParse(req.body);
+      if (!parsed.success)
+        return sendErr(reply, 400, zodMessage(parsed.error.issues), "invalid");
+      return panel(
+        reply,
+        setBoxWeb({
+          user: session.user,
+          requestId: params.data.id,
+          baseDomain,
+          body: parsed.data,
+        }),
+        (row) => serializeRequest(row),
+      );
     },
   );
 

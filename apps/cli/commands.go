@@ -86,7 +86,7 @@ func (a *app) cmdLogin(args []string) (int, error) {
 	if !tokenPattern.MatchString(token) {
 		return 0, usageErr("not a homehost access token (expected hht_ followed by 43 URL-safe characters)")
 	}
-	machines, err := a.newClient(base, token).listMachines()
+	info, err := a.newClient(base, token).tokenInfo()
 	if err != nil {
 		var ce *cliError
 		if errors.As(err, &ce) && ce.code == "unauthorized" {
@@ -97,7 +97,7 @@ func (a *app) cmdLogin(args []string) (int, error) {
 	if err := saveConfig(a.configPath, config{URL: base, Token: token}); err != nil {
 		return 0, err
 	}
-	fmt.Fprintf(a.stdout, "logged in to %s (%d machines visible)\n", base, len(machines))
+	fmt.Fprintf(a.stdout, "logged in to %s (%s, scopes: %s)\n", base, info.User.Name, strings.Join(info.Scopes, ", "))
 	return 0, nil
 }
 
@@ -145,6 +145,342 @@ func (a *app) cmdMachines(args []string) (int, error) {
 	return 0, tw.Flush()
 }
 
+func printMachine(w io.Writer, m agentMachine) {
+	fmt.Fprintf(w, "name: %s\nid: %s\nkind: %s\nplan: %s\nstatus: %s\nhostname: %s\ncapabilities: %s\n",
+		m.Name, m.ID, m.Kind, m.PlanID, m.Status, m.Hostname, strings.Join(m.Capabilities, ", "))
+	fmt.Fprintf(w, "setup: %s\n", m.SetupStatus)
+	if m.SetupStep != nil {
+		fmt.Fprintf(w, "setup-step: %s\n", *m.SetupStep)
+	}
+	if m.SetupError != nil {
+		fmt.Fprintf(w, "setup-error: %s\n", *m.SetupError)
+	}
+	if m.SSHGateway != nil {
+		fmt.Fprintf(w, "ssh: ssh %s@%s\n", m.SSHGateway.User, m.SSHGateway.Host)
+	}
+	if m.Web != nil {
+		fmt.Fprintf(w, "web: %s -> port %d\n", m.Web.URL, m.Web.Port)
+	}
+}
+
+func (a *app) cmdCreate(args []string) (int, error) {
+	fl := a.flagSet("create")
+	name := fl.String("name", "", "machine name")
+	plan := fl.String("plan", "", "plan id, e.g. vm-medium")
+	recipe := fl.String("recipe", "", "recipe id, e.g. docker")
+	sshKey := fl.String("ssh-pubkey", "", "SSH public key")
+	desktopEnv := fl.String("desktop-env", "", "desktop environment")
+	eula := fl.Bool("eula", false, "accept the recipe EULA")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 0, "homehost create --name NAME --plan PLAN [--recipe RECIPE] [--ssh-pubkey KEY] [--desktop-env ENV] [--eula]"); err != nil {
+		return 0, err
+	}
+	if *name == "" || *plan == "" {
+		return 0, usageErr("--name and --plan are required")
+	}
+	body := createMachineBody{
+		Name:       *name,
+		PlanID:     *plan,
+		RecipeID:   *recipe,
+		SSHPubkey:  *sshKey,
+		DesktopEnv: *desktopEnv,
+	}
+	if *eula {
+		accepted := true
+		body.EULAAccepted = &accepted
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	m, err := cl.createMachine(body)
+	if err != nil {
+		return 0, err
+	}
+	printMachine(a.stdout, m)
+	return 0, nil
+}
+
+func (a *app) cmdDelete(args []string) (int, error) {
+	fl := a.flagSet("delete")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 1, "homehost delete <machine>"); err != nil {
+		return 0, err
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	if err := cl.deleteMachine(fl.Arg(0)); err != nil {
+		return 0, err
+	}
+	fmt.Fprintf(a.stdout, "deleted %s\n", fl.Arg(0))
+	return 0, nil
+}
+
+func (a *app) cmdRetrySetup(args []string) (int, error) {
+	fl := a.flagSet("retry-setup")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 1, "homehost retry-setup <machine>"); err != nil {
+		return 0, err
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	m, err := cl.retrySetup(fl.Arg(0))
+	if err != nil {
+		return 0, err
+	}
+	printMachine(a.stdout, m)
+	return 0, nil
+}
+
+func (a *app) cmdDecision(decision string, args []string) (int, error) {
+	fl := a.flagSet(decision)
+	reason := fl.String("reason", "", "decision reason")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 1, "homehost "+decision+" <machine> [--reason TEXT]"); err != nil {
+		return 0, err
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	m, err := cl.decideMachine(fl.Arg(0), decisionBody{Decision: decision, Reason: *reason})
+	if err != nil {
+		return 0, err
+	}
+	printMachine(a.stdout, m)
+	return 0, nil
+}
+
+func (a *app) cmdRetry(args []string) (int, error) {
+	fl := a.flagSet("retry")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 1, "homehost retry <machine>"); err != nil {
+		return 0, err
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	m, err := cl.retryProvision(fl.Arg(0))
+	if err != nil {
+		return 0, err
+	}
+	printMachine(a.stdout, m)
+	return 0, nil
+}
+
+func (a *app) cmdWeb(args []string) (int, error) {
+	fl := a.flagSet("web")
+	clear := fl.Bool("clear", false, "remove the web exposure")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	var body setWebBody
+	machine := fl.Arg(0)
+	if *clear {
+		if err := checkArgs(fl, 1, "homehost web --clear <machine>"); err != nil {
+			return 0, err
+		}
+	} else {
+		if err := checkArgs(fl, 3, "homehost web <machine> <hostname> <port>"); err != nil {
+			return 0, err
+		}
+		host := fl.Arg(1)
+		port, err := strconv.Atoi(fl.Arg(2))
+		if err != nil || port < 1 || port > 65535 {
+			return 0, usageErr("port must be between 1 and 65535")
+		}
+		body = setWebBody{Hostname: &host, Port: &port}
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	m, err := cl.setWeb(machine, body)
+	if err != nil {
+		return 0, err
+	}
+	if m.Web == nil {
+		fmt.Fprintf(a.stdout, "%s: web exposure cleared\n", m.Name)
+		return 0, nil
+	}
+	fmt.Fprintf(a.stdout, "%s: %s -> port %d\n", m.Name, m.Web.URL, m.Web.Port)
+	return 0, nil
+}
+
+func printService(w io.Writer, s managedService) {
+	url := "-"
+	if s.URL != nil {
+		url = *s.URL
+	}
+	fmt.Fprintf(w, "name: %s\nid: %s\nstatus: %s\nruntime: %s\nurl: %s\n", s.Name, s.ID, s.Status, s.Runtime, url)
+	if s.Error != nil {
+		fmt.Fprintf(w, "error: %s\n", *s.Error)
+	}
+	if len(s.MissingEnv) > 0 {
+		fmt.Fprintf(w, "missing-env: %s\n", strings.Join(s.MissingEnv, ", "))
+	}
+}
+
+func (a *app) cmdServices(args []string) (int, error) {
+	fl := a.flagSet("services")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 1, "homehost services <machine>"); err != nil {
+		return 0, err
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	services, err := cl.listServices(fl.Arg(0))
+	if err != nil {
+		return 0, err
+	}
+	tw := tabwriter.NewWriter(a.stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "NAME\tID\tSTATUS\tURL")
+	for _, s := range services {
+		url := "-"
+		if s.URL != nil {
+			url = *s.URL
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", s.Name, s.ID, s.Status, url)
+	}
+	return 0, tw.Flush()
+}
+
+func (a *app) cmdServiceCreate(args []string) (int, error) {
+	fl := a.flagSet("service-create")
+	name := fl.String("name", "", "service name")
+	template := fl.String("template", "", "service template id")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 1, "homehost service-create <machine> --name NAME --template ID"); err != nil {
+		return 0, err
+	}
+	if *name == "" || *template == "" {
+		return 0, usageErr("--name and --template are required")
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	s, err := cl.createService(fl.Arg(0), createServiceBody{Kind: "template", Name: *name, TemplateID: *template})
+	if err != nil {
+		return 0, err
+	}
+	printService(a.stdout, s)
+	return 0, nil
+}
+
+func (a *app) cmdServiceAction(args []string) (int, error) {
+	fl := a.flagSet("service-action")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 3, "homehost service-action <machine> <service> <deploy|start|stop|restart>"); err != nil {
+		return 0, err
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	s, err := cl.serviceAction(fl.Arg(0), fl.Arg(1), fl.Arg(2))
+	if err != nil {
+		return 0, err
+	}
+	printService(a.stdout, s)
+	return 0, nil
+}
+
+func (a *app) cmdServicePort(args []string) (int, error) {
+	fl := a.flagSet("service-port")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 3, "homehost service-port <machine> <service> <port|none>"); err != nil {
+		return 0, err
+	}
+	var port *int
+	if fl.Arg(2) != "none" {
+		n, err := strconv.Atoi(fl.Arg(2))
+		if err != nil || n < 1 || n > 65535 {
+			return 0, usageErr("port must be between 1 and 65535, or none")
+		}
+		port = &n
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	s, err := cl.setServicePort(fl.Arg(0), fl.Arg(1), port)
+	if err != nil {
+		return 0, err
+	}
+	printService(a.stdout, s)
+	return 0, nil
+}
+
+func (a *app) cmdServiceLogs(args []string) (int, error) {
+	fl := a.flagSet("service-logs")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 2, "homehost service-logs <machine> <service>"); err != nil {
+		return 0, err
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	logs, err := cl.serviceLogs(fl.Arg(0), fl.Arg(1))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := io.WriteString(a.stdout, logs.Text); err != nil {
+		return 0, err
+	}
+	if logs.Truncated {
+		fmt.Fprintln(a.stderr, "homehost: warning: logs truncated by the server")
+	}
+	return 0, nil
+}
+
+func (a *app) cmdServiceDelete(args []string) (int, error) {
+	fl := a.flagSet("service-delete")
+	if err := parseFlags(fl, args); err != nil {
+		return 0, err
+	}
+	if err := checkArgs(fl, 2, "homehost service-delete <machine> <service>"); err != nil {
+		return 0, err
+	}
+	cl, err := a.apiClient()
+	if err != nil {
+		return 0, err
+	}
+	if err := cl.deleteService(fl.Arg(0), fl.Arg(1)); err != nil {
+		return 0, err
+	}
+	fmt.Fprintf(a.stdout, "deleted service %s\n", fl.Arg(1))
+	return 0, nil
+}
+
 func (a *app) cmdStatus(args []string) (int, error) {
 	fl := a.flagSet("status")
 	if err := parseFlags(fl, args); err != nil {
@@ -161,8 +497,7 @@ func (a *app) cmdStatus(args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	fmt.Fprintf(a.stdout, "name: %s\nid: %s\nkind: %s\nplan: %s\nstatus: %s\nhostname: %s\ncapabilities: %s\n",
-		m.Name, m.ID, m.Kind, m.PlanID, m.Status, m.Hostname, strings.Join(m.Capabilities, ", "))
+	printMachine(a.stdout, m)
 	return 0, nil
 }
 

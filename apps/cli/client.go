@@ -15,14 +15,105 @@ const apiTimeout = 60 * time.Second
 const maxResponseBytes = 16 << 20
 
 // Wire shapes mirror packages/shared/src/agent-access.ts.
+type agentMachineWeb struct {
+	Hostname string `json:"hostname"`
+	Port     int    `json:"port"`
+	URL      string `json:"url"`
+}
+
 type agentMachine struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Kind         string   `json:"kind"`
-	PlanID       string   `json:"planId"`
-	Status       string   `json:"status"`
-	Hostname     string   `json:"hostname"`
-	Capabilities []string `json:"capabilities"`
+	ID              string           `json:"id"`
+	Name            string           `json:"name"`
+	Kind            string           `json:"kind"`
+	PlanID          string           `json:"planId"`
+	Status          string           `json:"status"`
+	Hostname        string           `json:"hostname"`
+	Capabilities    []string         `json:"capabilities"`
+	RecipeID        *string          `json:"recipeId"`
+	SetupStatus     string           `json:"setupStatus"`
+	SetupStep       *string          `json:"setupStep"`
+	SetupError      *string          `json:"setupError"`
+	GameAddress     *string          `json:"gameAddress"`
+	BuildMs         *int64           `json:"buildMs"`
+	SSHGateway      *sshGateway      `json:"sshGateway"`
+	DesktopHostname *string          `json:"desktopHostname"`
+	DesktopURL      *string          `json:"desktopUrl"`
+	DesktopUser     *string          `json:"desktopUser"`
+	Web             *agentMachineWeb `json:"web"`
+}
+
+type sshGateway struct {
+	Host string `json:"host"`
+	User string `json:"user"`
+}
+
+type tokenInfo struct {
+	User struct {
+		ID    string  `json:"id"`
+		Name  string  `json:"name"`
+		Role  string  `json:"role"`
+		Tier  string  `json:"tier"`
+		Email *string `json:"email"`
+	} `json:"user"`
+	Scopes     []string `json:"scopes"`
+	MachineIDs []string `json:"machineIds"`
+	ExpiresAt  string   `json:"expiresAt"`
+}
+
+type createMachineBody struct {
+	Name         string `json:"name"`
+	PlanID       string `json:"planId"`
+	RecipeID     string `json:"recipeId,omitempty"`
+	SSHPubkey    string `json:"sshPubkey,omitempty"`
+	DesktopEnv   string `json:"desktopEnv,omitempty"`
+	EULAAccepted *bool  `json:"eulaAccepted,omitempty"`
+}
+
+type decisionBody struct {
+	Decision string `json:"decision"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+type setWebBody struct {
+	Hostname *string `json:"hostname"`
+	Port     *int    `json:"port"`
+}
+
+type managedService struct {
+	ID         string   `json:"id"`
+	RequestID  string   `json:"requestId"`
+	Name       string   `json:"name"`
+	Kind       string   `json:"kind"`
+	TemplateID *string  `json:"templateId"`
+	Runtime    string   `json:"runtime"`
+	Status     string   `json:"status"`
+	Error      *string  `json:"error"`
+	Port       *int     `json:"port"`
+	URL        *string  `json:"url"`
+	MissingEnv []string `json:"missingEnv"`
+}
+
+type serviceList struct {
+	Services []managedService `json:"services"`
+}
+
+type serviceLogs struct {
+	Text      string `json:"text"`
+	Truncated bool   `json:"truncated"`
+}
+
+type createServiceBody struct {
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	TemplateID string `json:"templateId"`
+}
+
+type serviceActionBody struct {
+	Action string `json:"action"`
+}
+
+type setServicePortBody struct {
+	Port *int `json:"port"`
 }
 
 type machineList struct {
@@ -152,6 +243,80 @@ func apiFailure(status int, raw []byte) error {
 
 func machinePath(name string) string {
 	return "/api/machines/" + url.PathEscape(name)
+}
+
+func (c *client) tokenInfo() (tokenInfo, error) {
+	var out tokenInfo
+	err := c.do(http.MethodGet, "/api/token", nil, &out, apiTimeout)
+	return out, err
+}
+
+func (c *client) createMachine(body createMachineBody) (agentMachine, error) {
+	var m agentMachine
+	err := c.do(http.MethodPost, "/api/machines", body, &m, apiTimeout)
+	return m, err
+}
+
+func (c *client) deleteMachine(name string) error {
+	return c.do(http.MethodDelete, machinePath(name), nil, nil, apiTimeout)
+}
+
+func (c *client) retrySetup(name string) (agentMachine, error) {
+	var m agentMachine
+	err := c.do(http.MethodPost, machinePath(name)+"/setup/retry", nil, &m, apiTimeout)
+	return m, err
+}
+
+func (c *client) decideMachine(name string, body decisionBody) (agentMachine, error) {
+	var m agentMachine
+	err := c.do(http.MethodPost, machinePath(name)+"/decision", body, &m, apiTimeout)
+	return m, err
+}
+
+func (c *client) retryProvision(name string) (agentMachine, error) {
+	var m agentMachine
+	err := c.do(http.MethodPost, machinePath(name)+"/retry", nil, &m, apiTimeout)
+	return m, err
+}
+
+func (c *client) setWeb(name string, body setWebBody) (agentMachine, error) {
+	var m agentMachine
+	err := c.do(http.MethodPut, machinePath(name)+"/web", body, &m, apiTimeout)
+	return m, err
+}
+
+func (c *client) listServices(name string) ([]managedService, error) {
+	var out serviceList
+	err := c.do(http.MethodGet, machinePath(name)+"/services", nil, &out, apiTimeout)
+	return out.Services, err
+}
+
+func (c *client) createService(name string, body createServiceBody) (managedService, error) {
+	var s managedService
+	err := c.do(http.MethodPost, machinePath(name)+"/services", body, &s, apiTimeout)
+	return s, err
+}
+
+func (c *client) serviceAction(name, service, action string) (managedService, error) {
+	var s managedService
+	err := c.do(http.MethodPost, machinePath(name)+"/services/"+url.PathEscape(service)+"/actions", serviceActionBody{Action: action}, &s, apiTimeout)
+	return s, err
+}
+
+func (c *client) setServicePort(name, service string, port *int) (managedService, error) {
+	var s managedService
+	err := c.do(http.MethodPut, machinePath(name)+"/services/"+url.PathEscape(service)+"/port", setServicePortBody{Port: port}, &s, apiTimeout)
+	return s, err
+}
+
+func (c *client) serviceLogs(name, service string) (serviceLogs, error) {
+	var out serviceLogs
+	err := c.do(http.MethodGet, machinePath(name)+"/services/"+url.PathEscape(service)+"/logs", nil, &out, apiTimeout)
+	return out, err
+}
+
+func (c *client) deleteService(name, service string) error {
+	return c.do(http.MethodDelete, machinePath(name)+"/services/"+url.PathEscape(service), nil, nil, apiTimeout)
 }
 
 func (c *client) listMachines() ([]agentMachine, error) {

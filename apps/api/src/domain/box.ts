@@ -32,7 +32,8 @@ export class BoxConflict extends Data.TaggedError("BoxConflict")<{
     | "not_deployed"
     | "no_port"
     | "domain_exists"
-    | "domain_limit";
+    | "domain_limit"
+    | "web_hostname_taken";
 }> {}
 /** The request is well formed but not acceptable. */
 export class BoxInvalid extends Data.TaggedError("BoxInvalid")<{
@@ -153,11 +154,7 @@ export function boxOf(
   waiter: ExecSubscriber,
   machine: Pick<MachineRow, "id" | "ownerId">,
 ): Box {
-  const run = (
-    operation: ExecOperation,
-    maxBytes: number,
-    timeoutMs: number,
-  ) =>
+  const run = (operation: ExecOperation, maxBytes: number, timeoutMs: number) =>
     executeExec(waiter, {
       owner: { userId: machine.ownerId, tokenId: null },
       machineId: machine.id,
@@ -189,11 +186,7 @@ export function boxOf(
       return yield* write(GUEST_TOOL_PATH, GUEST_TOOL, 0o755);
     });
   const hh = (args: readonly string[], timeoutMs?: number, maxBytes?: number) =>
-    command(
-      [GUEST_TOOL_PATH, ...args.map(shq)].join(" "),
-      timeoutMs,
-      maxBytes,
-    );
+    command([GUEST_TOOL_PATH, ...args.map(shq)].join(" "), timeoutMs, maxBytes);
   return { command, write, prepare, hh };
 }
 

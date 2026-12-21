@@ -113,6 +113,10 @@ export const serverRequests = pgTable(
     sshPasswordHash: text("ssh_password_hash"),
     sshHostKeys: text("ssh_host_keys"),
     sshGatewayKey: text("ssh_gateway_key"),
+    // Migration 0025 (agent-managed machines): explicit box-level HTTP
+    // exposure, one label under the panel base domain proxied to ipv4:port.
+    webHostname: text("web_hostname"),
+    webPort: integer("web_port"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -148,6 +152,21 @@ export const serverRequests = pgTable(
       "server_requests_setup_step_check",
       sql`${t.setupStep} IS NULL OR ${t.setupStep} IN ('update_packages','install_java','download_minecraft','configure_minecraft','install_node','install_python','install_docker','start_service','wait_ready')`,
     ),
+    check(
+      "server_requests_web_pair_check",
+      sql`(${t.webHostname} IS NULL) = (${t.webPort} IS NULL)`,
+    ),
+    check(
+      "server_requests_web_port_check",
+      sql`${t.webPort} IS NULL OR ${t.webPort} BETWEEN 1 AND 65535`,
+    ),
+    check(
+      "server_requests_web_hostname_check",
+      sql`${t.webHostname} IS NULL OR (length(${t.webHostname}) <= 253 AND ${t.webHostname} ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')`,
+    ),
+    uniqueIndex("server_requests_web_hostname_unique")
+      .on(t.webHostname)
+      .where(sql`${t.webHostname} IS NOT NULL`),
     index("server_requests_owner_id_idx").on(t.ownerId),
     index("server_requests_status_idx").on(t.status),
     index("server_requests_owner_status_idx").on(t.ownerId, t.status),

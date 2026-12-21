@@ -1,5 +1,10 @@
 import { z } from "zod";
-import type { RequestStatus } from "./control-plane.js";
+import type { PortalUser, RequestStatus } from "./control-plane.js";
+import type {
+  RecipeId,
+  SetupStatus,
+  SetupStepId,
+} from "./concierge-catalog.js";
 
 export const ACCESS_TOKEN_PREFIX = "hht_";
 export const ACCESS_TOKEN_PATTERN = /^hht_[A-Za-z0-9_-]{43}$/;
@@ -7,6 +12,9 @@ export const ACCESS_SCOPES = [
   "machines:read",
   "machines:exec",
   "machines:power",
+  "machines:provision",
+  "machines:approve",
+  "machines:services",
 ] as const;
 export type AccessScope = (typeof ACCESS_SCOPES)[number];
 export const ACCESS_TOKEN_MAX_DAYS = 90;
@@ -66,6 +74,13 @@ export interface CreatedAccessToken {
 export type MachineKind = "container" | "vm";
 export type MachineCapability = "exec" | "files" | "power" | "desktop";
 
+/** Explicit box-level HTTP exposure for stacks the panel does not manage. */
+export interface AgentMachineWeb {
+  hostname: string;
+  port: number;
+  url: string;
+}
+
 /** A machine as agents see it; addressed by id or by its unique name. */
 export interface AgentMachine {
   id: string;
@@ -75,6 +90,25 @@ export interface AgentMachine {
   status: RequestStatus;
   hostname: string;
   capabilities: MachineCapability[];
+  recipeId: RecipeId | null;
+  setupStatus: SetupStatus;
+  setupStep: SetupStepId | null;
+  setupError: string | null;
+  gameAddress: string | null;
+  buildMs: number | null;
+  sshGateway: { host: string; user: string } | null;
+  desktopHostname: string | null;
+  desktopUrl: string | null;
+  desktopUser: string | null;
+  web: AgentMachineWeb | null;
+}
+
+/** GET /api/token: identity and limits of the presented bearer token. */
+export interface TokenInfoResponse {
+  user: Pick<PortalUser, "id" | "name" | "role" | "tier" | "email">;
+  scopes: AccessScope[];
+  machineIds: string[] | null;
+  expiresAt: string;
 }
 
 export interface AgentMachineListResponse {
@@ -146,3 +180,28 @@ export const PowerBody = z
   .object({ action: z.enum(["start", "stop"]) })
   .strict();
 export type PowerInput = z.infer<typeof PowerBody>;
+
+/** POST /api/machines/:machine/decision (operator tokens only). */
+export const DecisionBody = z
+  .object({
+    decision: z.enum(["approve", "reject"]),
+    reason: z.string().max(500).optional(),
+  })
+  .strict();
+export type DecisionInput = z.infer<typeof DecisionBody>;
+
+/**
+ * PUT /api/machines/:machine/web (and PUT /api/requests/:id/web): one label
+ * under the panel base domain, proxied to the box IPv4:port. Both null clears.
+ */
+export const SetBoxWebBody = z
+  .object({
+    hostname: z.string().max(300).nullable(),
+    port: z.number().int().min(1).max(65535).nullable(),
+  })
+  .strict()
+  .refine(
+    (b) => (b.hostname === null) === (b.port === null),
+    "hostname and port must be set together or both null",
+  );
+export type SetBoxWebInput = z.infer<typeof SetBoxWebBody>;

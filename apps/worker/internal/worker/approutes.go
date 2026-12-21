@@ -38,6 +38,15 @@ type appRoute struct {
 	domains   []appDomain
 }
 
+// boxRoute is an explicit box-level HTTP exposure: one hostname under the
+// panel base domain proxied to the box IPv4 and port.
+type boxRoute struct {
+	requestID string
+	hostname  string
+	ipv4      string
+	port      int
+}
+
 // appRoutesFileName is env-scoped so prod and dev workers sharing one routes
 // dir never overwrite each other.
 func appRoutesFileName(env string) string { return "apps-" + env + ".yml" }
@@ -100,12 +109,55 @@ func (w *Worker) loadAppRoutes(ctx context.Context) ([]appRoute, error) {
 	return out, rows.Err()
 }
 
+// loadBoxRoutes lists this env's explicitly exposed boxes in request id order.
+func (w *Worker) loadBoxRoutes(ctx context.Context) ([]boxRoute, error) {
+	rows, err := w.db.Query(ctx, `
+		SELECT r.id::text, r.web_hostname, r.web_port, r.ipv4
+		FROM server_requests r
+		JOIN users u ON u.id = r.owner_id
+		WHERE r.web_hostname IS NOT NULL AND r.web_port IS NOT NULL
+			AND r.status = 'running' AND r.ipv4 IS NOT NULL
+			AND (u.account_status = 'approved' OR u.role = 'operator')
+			AND `+envScope+`
+		ORDER BY r.id
+	`, w.cfg.BaseDomain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []boxRoute
+	for rows.Next() {
+		var (
+			rt boxRoute
+			ip string
+		)
+		if err := rows.Scan(&rt.requestID, &rt.hostname, &rt.port, &ip); err != nil {
+			return nil, err
+		}
+		cleanIP, ipOK := w.checkTenantIPv4(ip)
+		switch {
+		case !validAppHostname(rt.hostname):
+			w.log.Printf("app routes: skip box %s: invalid hostname", rt.requestID)
+			continue
+		case !ipOK:
+			w.log.Printf("app routes: skip box %s: invalid ipv4", rt.requestID)
+			continue
+		case rt.port < 1 || rt.port > 65535:
+			w.log.Printf("app routes: skip box %s: invalid port", rt.requestID)
+			continue
+		}
+		rt.ipv4 = cleanIP
+		out = append(out, rt)
+	}
+	return out, rows.Err()
+}
+
 // buildAppRoutesYaml renders every route into one file, like
 // buildDesktopRouteYaml: websecure routers with a certificate resolver
 // (`letsencrypt` wildcard for the service hostname, `letsencrypt-http` for
 // custom domains), web routers redirecting to https, and plain-HTTP
 // backends on the box's IPv4 (the edge network has IPv6 disabled).
-func buildAppRoutesYaml(env string, routes []appRoute) string {
+func buildAppRoutesYaml(env string, routes []appRoute, boxRoutes []boxRoute) string {
 	redirect := "app-" + env + "-https-redirect"
 	var routers, services strings.Builder
 	router := func(name, host, resolver, service string) {
@@ -113,13 +165,21 @@ func buildAppRoutesYaml(env string, routes []appRoute) string {
 		routers.WriteString("    " + name + ":\n      rule: " + rule + "\n      entryPoints:\n        - websecure\n      service: " + service + "\n      tls:\n        certResolver: " + resolver + "\n")
 		routers.WriteString("    " + name + "-http:\n      rule: " + rule + "\n      entryPoints:\n        - web\n      middlewares:\n        - " + redirect + "\n      service: " + service + "\n")
 	}
+	backend := func(name, ipv4 string, port int) {
+		services.WriteString("    " + name + ":\n      loadBalancer:\n        servers:\n          - url: \"http://" + ipv4 + ":" + strconv.Itoa(port) + "\"\n")
+	}
 	for _, rt := range routes {
 		svc := "app-" + rt.serviceID
 		router(svc, rt.hostname, "letsencrypt", svc)
 		for _, d := range rt.domains {
 			router("appdomain-"+d.id, d.hostname, "letsencrypt-http", svc)
 		}
-		services.WriteString("    " + svc + ":\n      loadBalancer:\n        servers:\n          - url: \"http://" + rt.ipv4 + ":" + strconv.Itoa(rt.port) + "\"\n")
+		backend(svc, rt.ipv4, rt.port)
+	}
+	for _, rt := range boxRoutes {
+		svc := "box-" + rt.requestID
+		router(svc, rt.hostname, "letsencrypt", svc)
+		backend(svc, rt.ipv4, rt.port)
 	}
 	return "http:\n  routers:\n" + routers.String() +
 		"  middlewares:\n    " + redirect + ":\n      redirectScheme:\n        scheme: https\n        permanent: true\n" +
@@ -134,6 +194,10 @@ func (w *Worker) syncAppRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	boxRoutes, err := w.loadBoxRoutes(ctx)
+	if err != nil {
+		return err
+	}
 	file := filepath.Join(w.cfg.RoutesDir, appRoutesFileName(w.cfg.Env))
 	current, err := os.ReadFile(file)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -144,24 +208,24 @@ func (w *Worker) syncAppRoutes(ctx context.Context) error {
 	for _, rt := range routes {
 		domains += len(rt.domains)
 	}
-	if len(routes) == 0 {
+	if len(routes) == 0 && len(boxRoutes) == 0 {
 		if !exists {
 			return nil
 		}
 		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		w.log.Printf("app routes: 0 service(s), 0 domain(s)")
+		w.log.Printf("app routes: 0 service(s), 0 domain(s), 0 box(es)")
 		return nil
 	}
-	next := []byte(buildAppRoutesYaml(w.cfg.Env, routes))
+	next := []byte(buildAppRoutesYaml(w.cfg.Env, routes, boxRoutes))
 	if exists && bytes.Equal(current, next) {
 		return nil
 	}
 	if err := writeFileAtomic(file, next); err != nil {
 		return err
 	}
-	w.log.Printf("app routes: %d service(s), %d domain(s)", len(routes), domains)
+	w.log.Printf("app routes: %d service(s), %d domain(s), %d box(es)", len(routes), domains, len(boxRoutes))
 	return nil
 }
 

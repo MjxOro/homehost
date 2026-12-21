@@ -20,25 +20,22 @@ job fails with the check that never passed and follows the normal attempts-cappe
 requeue, which relaunches the same instance name and address. Boxes without an
 IPv6 skip the gate. The panel shows no SSH hostname while a box is `provisioning`.
 
-The current showcase only reserves names under `lab.example.test`: it does
-not publish DNS or provision instances. The production worker publishes each
-box's AAAA, installs the requester's SSH key for root, makes sshd keys-only,
-installs the gateway key, records the box's host keys for the gateway, and
-derives the address deterministically from the request ID so relaunches
-converge.
+The production worker publishes each box's AAAA, installs the requester's SSH
+key for root, makes sshd keys-only, installs the gateway key, records the box's
+host keys for the gateway, and derives the address deterministically from the
+request ID so relaunches converge. Showcase mode only reserves names under
+`lab.example.test`; it publishes no DNS and provisions no instances.
 
-Data path (prod host): Route64 routes the /64 to the host over the
-WireGuard tunnel `r64lan` (`wg-quick@r64lan`, which also carries the host's
-default IPv6 route). The host is the /64's gateway on the Incus bridge:
-`<IPV6_PREFIX>::ffff/64` on `incusbr0`, and each box gets a static address
-plus that gateway through cloud-init. Incus runs the bridge with
-`ipv6.address=none`, so every Incus daemon (re)start (unattended upgrades
-restart it too) brings `incusbr0` back with IPv6 disabled, which removes
-the gateway and cuts every box off at once while DNS and the tunnel still
-look healthy. `homehost-brnet.service` + `.timer` restore it after every
-Incus start and within 30s of any other removal; see `infra/host/README.md`
-("Tenant IPv6 gateway"). Quick check: `ip -6 addr show dev incusbr0` must
-list `<IPV6_PREFIX>::ffff/64`.
+Data path (Proxmox production): Route64 routes the /64 to the control-plane VM
+over the WireGuard tunnel `r64lan` (`wg-quick@r64lan`, which also carries the
+host's default IPv6 route). The control-plane VM is the tenant gateway:
+`<IPV6_PREFIX>::ffff/64` plus `10.10.0.1/24` (DHCPv4 and IPv4 masquerade NAT)
+on its isolated tenant NIC (`enp6s19`, PVE bridge `vmbr1`). Tenant boxes are
+attached only to `vmbr1`; they are never on the PVE management bridge `vmbr0`.
+`netplan` persists the gateway address; `dnsmasq` serves DHCPv4; the
+`homehost_tenant` nftables table enforces isolation and tenant NAT. Quick
+check on the control-plane VM: `ip -addr show dev enp6s19` and
+`ip -6 route show dev enp6s19`.
 
 Panel edge: Traefik serves the panel hostname with Let's Encrypt DNS-01
 (`CF_DNS_API_TOKEN`, `ACME_EMAIL` in `infra/private/traefik.env`, never
@@ -47,7 +44,7 @@ the prod api/web containers (`infra/prod/compose.yml`). the worker never writes
 per-server SSH route files: SSH never goes through Traefik (direct IPv6, or
 the SSH gateway, which reads its routes from the database). Two HTTP exceptions, both written by the worker:
 desktop GUI VMs (per-desktop `gui-<instanceName>.yml`, see below) and web
-apps of managed services (one `apps-<env>.yml` per env, see
+apps plus explicitly exposed boxes (one `apps-<env>.yml` per env, see
 [services.md](services.md#web-addresses)). Both proxy HTTP to the box's
 private IPv4; SSH, game ports and other TCP/UDP never go through the edge.
 
@@ -61,12 +58,9 @@ scoped to the zone). See `infra/traefik/compose.yml`.
 
 IPv4 CGNAT/port filtering affects the v4 panel edge and the gateway's IPv4
 path (router WAN :22 → kitchen :2222): compare router WAN IPv4 with the
-public address to diagnose either. Direct IPv6 SSH only needs the routed /64. No VPS is required for
-the localhost showcase.
-
-The existing Traefik compose is a deployment starting point, **not launched**
-by the showcase. Its Docker provider/socket is not the tenant isolation model:
-never attach the host Docker socket to tenant workloads.
+public address to diagnose either. Direct IPv6 SSH only needs the routed /64.
+Traefik's Docker provider/socket is not the tenant isolation model: never
+attach the host Docker socket to tenant workloads.
 
 ## Abuse attribution
 
@@ -101,7 +95,16 @@ every start the worker runs a reconcile that inserts an open assignment for
 each live request with an `ipv6` but none open (boxes an old worker provisioned
 between the migration and its restart), and logs how many rows it inserted.
 
-## Desktop GUI exception (per-desktop HTTPS via Traefik) + worker topology
+## Worker topology
+
+The prod worker runs on the control-plane VM (`WORKER_PROVIDER=proxmox`,
+`WORKER_ENV=prod`, `WORKER_BASE_DOMAIN=homehost.risktozero.sh`) against the
+prod DB (`127.0.0.1:55434`). It drives PVE through the HTTPS API and keeps
+tenant guests in PVE pools (`tenant-<owner>`, `tenant-dev-<owner>` for dev).
+The dev loop uses the dev DB (`127.0.0.1:55433`) with `WORKER_ENV=dev`. The
+retired showcase DB (`55432`, no listener) must never be a worker target.
+
+## Desktop GUI exception (per-desktop HTTPS via Traefik)
 
 SSH stays direct-v6 or goes through the SSH gateway (above). Desktop hostnames resolve via wildcard DNS
 (`*.dev.<base>` + `*.homehost.risktozero.sh` A/AAAA at the edge host — no
@@ -114,23 +117,17 @@ HTTPS with `insecureSkipVerify` (KasmVNC self-signed backend cert).
 Stopped desktop = Traefik 502; rows keep showing the real VM state.
 Full runbook: `docs/desktop-gui.md`.
 
-Worker placement (2026-09-18): the dev worker (compose, `WORKER_ENV=dev`,
-`WORKER_BASE_DOMAIN=dev.homehost.risktozero.sh`) leases only `*.dev` rows
-in the dev DB (`127.0.0.1:55433`, volume `homehost-dev-postgres`) and puts
-VMs in `tenant-dev-*` projects; the host systemd worker
-(`WORKER_ENV=prod`, apex filter) owns prod rows in the prod DB
-(`127.0.0.1:55434`, volume `homehost-prod-postgres`) under legacy
-`tenant-*` projects. Pre-split dev VMs (legacy names) stay put and keep
-working; only new dev rows take the `dev-req-*` shape. The retired
-showcase DB (`55432`, no listener) must never be a worker target.
-
-## Web apps (managed services)
+## Web apps and box web exposure
 
 A managed service with a port is served at
 `<service>-<8 hex>.<base>`, a flat name the `*.<base>` wildcard sends to the
-edge, with the wildcard certificate. Custom domains CNAME to that name and
-get a per-domain certificate from the `letsencrypt-http` resolver (HTTP-01
-on :80; Let's Encrypt validates over IPv6 when the name has an AAAA). The
-worker re-renders `apps-<env>.yml` from the database every 5s: routes follow
-box start/stop, IPv4 changes, port changes and teardown without jobs.
-Details and the verification rules: [services.md](services.md#web-addresses).
+edge, with the wildcard certificate. A box can also expose one HTTP port at
+one explicit label under `<base>` (`server_requests.web_hostname` /
+`web_port`), rendered as `box-<requestID>`. Custom domains CNAME to a
+service hostname and get a per-domain certificate from the
+`letsencrypt-http` resolver (HTTP-01 on :80; Let's Encrypt validates over
+IPv6 when the name has an AAAA). The worker re-renders `apps-<env>.yml` from
+the database every 5s: routes follow box start/stop, IPv4 changes, port
+changes and teardown without jobs. Details and collision rules:
+[services.md](services.md#web-addresses) and
+[agent-access.md](agent-access.md#box-web-exposure-and-potluk-staging).
