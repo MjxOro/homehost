@@ -39,7 +39,7 @@ func TestLoginRejectsMalformedToken(t *testing.T) {
 func TestLoginVerifiesAndSavesToken(t *testing.T) {
 	tok := newToken(t)
 	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/machines" {
+		if r.URL.Path != "/api/token" {
 			t.Errorf("path = %s", r.URL.Path)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer "+tok {
@@ -48,7 +48,7 @@ func TestLoginVerifiesAndSavesToken(t *testing.T) {
 		if got := r.Header.Get("User-Agent"); !strings.HasPrefix(got, "homehost/") {
 			t.Errorf("user agent = %q", got)
 		}
-		respond(w, http.StatusOK, `{"machines":[]}`)
+		respond(w, http.StatusOK, `{"user":{"id":"u1","name":"Ada","role":"operator","tier":"technical","email":null},"scopes":["machines:provision"],"machineIds":null,"expiresAt":"2026-12-31T00:00:00.000Z"}`)
 	})
 	h := newHarness(t, nil)
 	h.app.stdin = strings.NewReader(tok + "\n")

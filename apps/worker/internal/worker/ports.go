@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// ErrNotFound marks a missing Incus instance or project. Teardown treats it
+// ErrNotFound marks a missing instance or project. Teardown treats it
 // as the desired end state.
 var ErrNotFound = errors.New("not found")
 
@@ -19,19 +19,47 @@ var ErrIsDirectory = errors.New("is a directory")
 // the job at once instead of falling back to a slow upstream image.
 var ErrImageMissing = errors.New("baked image missing")
 
-// LaunchSpec is one tenant instance as `incus launch` would create it.
+// Capabilities describes provider behaviors the worker adapts to during
+// provisioning without leaking hypervisor internals into jobs.go.
+type Capabilities struct {
+	// Name identifies the runtime in startup logs and error prefixes ("incus", "proxmox").
+	Name string
+	// CloudInitUserData reports whether Launch applies LaunchSpec.UserData and
+	// NetworkConfig directly (true for Incus; false for Proxmox, where native
+	// cloud-init sets SSHPubkey/IPv6 and desktop bootstrap runs post-boot via Exec).
+	CloudInitUserData bool
+	// ContainerNetworkManaged reports whether Launch configures static container
+	// IPv6 at the hypervisor layer (true for Proxmox net0; false for Incus where
+	// netplan is written in-guest).
+	ContainerNetworkManaged bool
+}
+
+// HostKeyLookup returns the stored ssh_host_keys for an instance, or "" if
+// none have been captured yet. Used by SSH-backed providers (Proxmox LXC) to
+// enforce strict host-key pinning on steady-state guest operations.
+type HostKeyLookup func(ctx context.Context, project, name string) (string, error)
+
+// LaunchSpec describes one tenant instance to create and start.
 type LaunchSpec struct {
-	// Image is a baked image alias, e.g. homehost/ubuntu-24.04/vm.
-	Image string
-	VM    bool
-	// Config holds instance config keys (limits, user-data, nesting).
-	Config map[string]string
-	// RootSizeGiB overrides the size of the profile's root disk.
+	// Image is the plan's canonical image alias, e.g. homehost/ubuntu-24.04/vm.
+	Image       string
+	VM          bool
+	CPU         int
+	MemoryMiB   int
 	RootSizeGiB int
-	// GPU shares the host's NVIDIA GPU with a container: the gpu device plus
-	// the host's driver userspace (nvidia.runtime). Launch refuses it for VMs,
-	// where the device would pass the whole card through.
+	Nesting     bool
+	// GPU shares the host's NVIDIA GPU with a container. Launch refuses it for VMs.
 	GPU bool
+
+	// Structured bootstrap inputs for providers that configure networking/SSH
+	// natively at launch time (e.g. Proxmox).
+	SSHPubkey   string
+	IPv6        string
+	IPv6Gateway string
+
+	// Raw cloud-init payloads for providers with Capabilities().CloudInitUserData == true.
+	UserData      string
+	NetworkConfig string
 }
 
 // InstanceState is the live status ("Running", "Stopped", ...) and the
@@ -50,7 +78,7 @@ type ExecResult struct {
 	Output   string
 }
 
-// RunSpec is one guest command for Incus.Run. Argv runs with stdin closed
+// RunSpec is one guest command for Runtime.Run. Argv runs with stdin closed
 // and killed after Timeout; Cwd is empty for the guest default; each stream
 // keeps at most MaxBytes.
 type RunSpec struct {
@@ -60,7 +88,7 @@ type RunSpec struct {
 	MaxBytes int
 }
 
-// RunResult is the outcome of Incus.Run. Err is set only on a transport
+// RunResult is the outcome of Runtime.Run. Err is set only on a transport
 // failure, when no exit status was observed. Both streams keep their tail.
 type RunResult struct {
 	ExitCode        *int
@@ -72,9 +100,11 @@ type RunResult struct {
 	Err             error
 }
 
-// Incus is the slice of the Incus API the worker drives. Every call is
+// Runtime is the compute hypervisor API the worker drives. Every call is
 // scoped to one tenant project.
-type Incus interface {
+type Runtime interface {
+	// Capabilities reports the provider's provisioning behaviors.
+	Capabilities() Capabilities
 	// EnsureProject creates the project if missing and gives its default
 	// profile the root disk and bridge NIC tenant launches depend on.
 	EnsureProject(ctx context.Context, project string) error

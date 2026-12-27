@@ -1,0 +1,20 @@
+# Rebuilds the baked Proxmox VE templates (security updates). Installed on the
+# Proxmox VE host alongside homehost-proxmox-templates.timer; see
+# infra/proxmox/README.md and docs/proxmox.md.
+#
+# Create /etc/homehost/proxmox-templates.env (root:root, mode 0600) with at
+# least WORKER_SSH_PUBKEY_FILE and WORKER_SSH_SOURCE_IP (plus PVE_STORAGE /
+# PVE_BRIDGE if non-default).
+[Unit]
+Description=Homehost baked Proxmox VE template rebuild
+After=pvedaemon.service pvestatd.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/homehost/proxmox-templates.env
+ExecStart=/usr/local/sbin/homehost-build-proxmox-templates
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+TimeoutStartSec=2h

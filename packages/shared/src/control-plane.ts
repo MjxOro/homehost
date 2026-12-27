@@ -106,6 +106,11 @@ export interface ServerRequest {
    * no gateway configured.
    */
   sshGateway: { host: string; user: string } | null;
+  /**
+   * Explicit box-level HTTP exposure (migration 0025): one label under the
+   * panel base domain proxied to the box IPv4 and port. Null when unset.
+   */
+  web: { hostname: string; port: number; url: string } | null;
 }
 
 /** Body of POST /api/requests. */

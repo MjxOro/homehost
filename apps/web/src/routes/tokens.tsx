@@ -39,6 +39,18 @@ const SCOPE_COPY: Record<AccessScope, { label: string; hint: string }> = {
     label: "Start and stop",
     hint: "Start and stop your machines.",
   },
+  "machines:provision": {
+    label: "Create and delete machines",
+    hint: "Create machine requests, delete machines you own, and retry failed setup.",
+  },
+  "machines:approve": {
+    label: "Approve requests",
+    hint: "Approve or reject pending machine requests and retry provisioning. Operator accounts only.",
+  },
+  "machines:services": {
+    label: "Manage services",
+    hint: "Expose a machine's web port and manage services on your machines.",
+  },
 };
 
 const DEFAULT_SCOPES: AccessScope[] = ["machines:read", "machines:exec"];

@@ -6,8 +6,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
+	"io"
+	"log"
 	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -107,6 +111,59 @@ func TestParseGatewayKey(t *testing.T) {
 	}
 }
 
+func TestPinPublicKey(t *testing.T) {
+	key := ed25519Key(t)
+
+	for _, tc := range []struct {
+		name     string
+		addr     netip.Addr
+		comment  string
+		wantFrom string
+	}{
+		{name: "ipv4", addr: netip.MustParseAddr("10.0.0.2"), comment: "homehost-worker", wantFrom: "10.0.0.2"},
+		{name: "mapped ipv4", addr: netip.MustParseAddr("::ffff:10.0.0.2"), comment: "homehost-worker", wantFrom: "10.0.0.2"},
+		{name: "ipv6", addr: netip.MustParseAddr("2001:db8::2"), comment: "homehost-worker", wantFrom: "2001:db8::2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PinPublicKey(key, tc.addr, tc.comment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantLine := `from="` + tc.wantFrom + `" ` + keyLine(key) + " " + tc.comment + "\n"
+			if got.Line != wantLine {
+				t.Fatalf("line = %q, want %q", got.Line, wantLine)
+			}
+			if got.Fingerprint != ssh.FingerprintSHA256(key) {
+				t.Fatalf("fingerprint = %q, want %q", got.Fingerprint, ssh.FingerprintSHA256(key))
+			}
+		})
+	}
+
+	if _, err := PinPublicKey(nil, netip.MustParseAddr("10.0.0.2"), "homehost-worker"); err == nil {
+		t.Error("nil key accepted")
+	}
+	for name, addr := range map[string]netip.Addr{
+		"zero addr": {},
+		"zoned v6":  netip.MustParseAddr("fe80::1%eth0"),
+	} {
+		if _, err := PinPublicKey(key, addr, "homehost-worker"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	for name, comment := range map[string]string{
+		"empty":        "",
+		"space":        "two words",
+		"tab":          "tab\tword",
+		"newline":      "line\nbreak",
+		"double quote": `bad"comment`,
+		"single quote": "bad'comment",
+	} {
+		if _, err := PinPublicKey(key, netip.MustParseAddr("10.0.0.2"), comment); err == nil {
+			t.Errorf("comment %s: accepted", name)
+		}
+	}
+}
+
 func TestSSHBaselineScript(t *testing.T) {
 	const keysEcho = "' | base64 -d > /etc/ssh/homehost/root.keys.tmp\n"
 	t.Run("gateway", func(t *testing.T) {
@@ -126,7 +183,7 @@ func TestSSHBaselineScript(t *testing.T) {
 		if err != nil || string(decoded) != gw.Line {
 			t.Fatalf("root.keys = %q (%v), want %q", decoded, err, gw.Line)
 		}
-		if !strings.Contains(script, "sshd -T -C user=root,host=gw,addr=10.0.0.9 | grep -qx 'passwordauthentication no'\n") {
+		if !strings.Contains(script, "sshd -T -C 'user=root,host=gw,addr=10.0.0.9' | grep -qx 'passwordauthentication no'\n") {
 			t.Fatalf("effective-config check missing for the source IP:\n%s", script)
 		}
 	})
@@ -136,8 +193,68 @@ func TestSSHBaselineScript(t *testing.T) {
 		if strings.Contains(script, "base64 -d") || !strings.Contains(script, ": > /etc/ssh/homehost/root.keys.tmp\n") {
 			t.Fatalf("root.keys must be written empty without a gateway:\n%s", script)
 		}
-		if !strings.Contains(script, "addr=10.0.0.1 ") {
+		if !strings.Contains(script, "sshd -T -C 'user=root,host=gw,addr=10.0.0.1' ") {
 			t.Fatalf("effective-config check lost its default address:\n%s", script)
+		}
+	})
+	t.Run("zoned ipv6 falls back and mapped ipv4 unmaps", func(t *testing.T) {
+		zoned := sshBaselineScript(GatewayKey{}, netip.MustParseAddr("fe80::1%eth0;id"))
+		shellSyntaxOK(t, zoned)
+		if strings.Contains(zoned, "eth0") || strings.Contains(zoned, ";id") {
+			t.Fatalf("zoned IPv6 leaked into baseline script:\n%s", zoned)
+		}
+		if !strings.Contains(zoned, "sshd -T -C 'user=root,host=gw,addr=10.0.0.1' ") {
+			t.Fatalf("zoned IPv6 did not fall back to default address:\n%s", zoned)
+		}
+		mapped := sshBaselineScript(GatewayKey{}, netip.MustParseAddr("::ffff:10.0.0.9"))
+		shellSyntaxOK(t, mapped)
+		if !strings.Contains(mapped, "sshd -T -C 'user=root,host=gw,addr=10.0.0.9' ") {
+			t.Fatalf("mapped IPv4 did not unmap:\n%s", mapped)
+		}
+	})
+	t.Run("gateway and extra worker key", func(t *testing.T) {
+		gw, _ := testGatewayKey(t)
+		wk, err := PinPublicKey(ed25519Key(t), netip.MustParseAddr("10.0.0.2"), "homehost-worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := sshBaselineScript(gw, netip.MustParseAddr("10.0.0.1"), wk)
+		shellSyntaxOK(t, script)
+		start := strings.Index(script, "echo '")
+		end := strings.Index(script, keysEcho)
+		if start < 0 || end < start {
+			t.Fatalf("root.keys write missing:\n%s", script)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(script[start+len("echo '") : end])
+		if err != nil || string(decoded) != gw.Line+wk.Line {
+			t.Fatalf("root.keys = %q (%v), want %q", decoded, err, gw.Line+wk.Line)
+		}
+	})
+	t.Run("extra worker key without gateway", func(t *testing.T) {
+		wk, err := PinPublicKey(ed25519Key(t), netip.MustParseAddr("10.0.0.2"), "homehost-worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := sshBaselineScript(GatewayKey{}, netip.Addr{}, wk)
+		shellSyntaxOK(t, script)
+		start := strings.Index(script, "echo '")
+		end := strings.Index(script, keysEcho)
+		if start < 0 || end < start {
+			t.Fatalf("root.keys write missing:\n%s", script)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(script[start+len("echo '") : end])
+		if err != nil || string(decoded) != wk.Line {
+			t.Fatalf("root.keys = %q (%v), want %q", decoded, err, wk.Line)
+		}
+	})
+	t.Run("zero extra key is identical to omitted", func(t *testing.T) {
+		gw, _ := testGatewayKey(t)
+		src := netip.MustParseAddr("10.0.0.1")
+		if sshBaselineScript(gw, src, GatewayKey{}) != sshBaselineScript(gw, src) {
+			t.Fatal("zero extra key altered baseline script")
+		}
+		if sshBaselineScript(GatewayKey{}, netip.Addr{}, GatewayKey{}) != sshBaselineScript(GatewayKey{}, netip.Addr{}) {
+			t.Fatal("zero extra key altered no-gateway baseline script")
 		}
 	})
 
@@ -330,5 +447,144 @@ func TestContainerSSHScript(t *testing.T) {
 	}
 	if !strings.Contains(script, "addresses: [2001:db8:1::5/64]") {
 		t.Fatal("in-guest IPv6 setup missing")
+	}
+}
+
+func TestDesktopBootstrapScript(t *testing.T) {
+	plan := contract.PlanByID("desktop-ubuntu")
+	if plan == nil || plan.Desktop == nil {
+		t.Fatal("desktop-ubuntu plan missing")
+	}
+	desktop := *plan.Desktop
+	u := desktop.User
+
+	script, err := desktopBootstrapScript(desktop, u, desktopPasswordFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellSyntaxOK(t, script)
+	for _, want := range []string{
+		"pwfile='" + desktopPasswordFile + "'\n",
+		"trap 'rm -f -- \"$pwfile\"' EXIT\n",
+		`Acquire::ForceIPv4 "true";`,
+		"/etc/apt/apt.conf.d/99-homehost-force-ipv4",
+		"chmod 0755 /home/" + u + "/.vnc/xstartup\n",
+		"chmod 0644 /etc/systemd/system/" + desktopService + "\n",
+		`[ -f "$pwfile" ] && cat -- "$pwfile" | sudo -u ` + u + " -H kasmvncpasswd -u " + u + " -w /home/" + u + "/.kasmpasswd && rm -f -- \"$pwfile\"",
+		"systemctl daemon-reload && systemctl enable --now " + desktopService + "\n",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("desktop bootstrap missing %q", want)
+		}
+	}
+
+	extractB64 := func(suffix string) string {
+		t.Helper()
+		const prefix = "printf '%s' '"
+		end := strings.Index(script, suffix)
+		if end < 0 {
+			t.Fatalf("missing %q in script:\n%s", suffix, script)
+		}
+		start := strings.LastIndex(script[:end], prefix)
+		if start < 0 {
+			t.Fatalf("missing %q before %q", prefix, suffix)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(script[start+len(prefix) : end])
+		if err != nil {
+			t.Fatalf("decode %q: %v", suffix, err)
+		}
+		return string(decoded)
+	}
+
+	if got := extractB64("' | base64 -d > /home/" + u + "/.vnc/xstartup\n"); got != desktopXstartup() {
+		t.Fatalf("xstartup = %q, want %q", got, desktopXstartup())
+	}
+	if got := extractB64("' | base64 -d > /etc/systemd/system/" + desktopService + "\n"); got != desktopSystemdUnit(desktop) {
+		t.Fatalf("systemd unit = %q, want %q", got, desktopSystemdUnit(desktop))
+	}
+
+	userIdx := strings.Index(script, "useradd -m -s /bin/bash "+u)
+	vncIdx := strings.Index(script, "mkdir -p /home/"+u+"/.vnc\n")
+	xstartupIdx := strings.Index(script, "> /home/"+u+"/.vnc/xstartup\n")
+	if userIdx < 0 || vncIdx < userIdx || xstartupIdx < vncIdx {
+		t.Fatalf("expected user creation -> .vnc dir -> xstartup write order (%d, %d, %d)", userIdx, vncIdx, xstartupIdx)
+	}
+
+	for _, badUser := range []string{"", "root;id", "../bad", "UPPER", "1start", "a b"} {
+		if _, err := desktopBootstrapScript(desktop, badUser, desktopPasswordFile); err == nil {
+			t.Errorf("desktopBootstrapScript accepted invalid username %q", badUser)
+		}
+		if _, err := appendDesktopToUserData(buildUserData("", GatewayKey{}), desktop, badUser, newPassword()); err == nil {
+			t.Errorf("appendDesktopToUserData accepted invalid username %q", badUser)
+		}
+	}
+	for _, badPath := range []string{"", "relative.pw", "/run/bad'pw", "/run/bad\npw"} {
+		if _, err := desktopBootstrapScript(desktop, u, badPath); err == nil {
+			t.Errorf("desktopBootstrapScript accepted invalid password file path %q", badPath)
+		}
+	}
+}
+
+func TestValidTenantIPv4AndDesktopRouteValidation(t *testing.T) {
+	cidr := netip.MustParsePrefix("10.10.0.0/24")
+	for _, tc := range []struct {
+		cidr netip.Prefix
+		ip   string
+		ok   bool
+	}{
+		{netip.Prefix{}, "10.0.0.9", true},
+		{netip.Prefix{}, "127.0.0.1", false},
+		{netip.Prefix{}, "169.254.169.254", false},
+		{netip.Prefix{}, "0.0.0.0", false},
+		{netip.Prefix{}, "::1", false},
+		{netip.Prefix{}, "2001:db8::1", false},
+		{netip.Prefix{}, "::ffff:10.0.0.9", false},
+		{netip.Prefix{}, "not-an-ip", false},
+		{cidr, "10.10.0.5", true},
+		{cidr, "10.10.1.5", false},
+		{cidr, "10.0.0.9", false},
+	} {
+		if _, ok := validTenantIPv4(tc.cidr, tc.ip); ok != tc.ok {
+			t.Errorf("validTenantIPv4(%v, %q) = %v, want %v", tc.cidr, tc.ip, ok, tc.ok)
+		}
+	}
+
+	dir := t.TempDir()
+	w := New(Config{
+		RoutesDir:       dir,
+		TenantCIDR:      cidr,
+		GatewaySourceIP: netip.MustParseAddr("10.10.0.1"),
+	}, nil, nil, nil, log.New(io.Discard, "", 0))
+
+	if _, ok := w.checkTenantIPv4("10.10.0.1"); ok {
+		t.Fatal("checkTenantIPv4 accepted GatewaySourceIP")
+	}
+	for name, bad := range map[string]desktopRoute{
+		"gateway ip":       {instanceName: "req-1", desktopHostname: "box-vnc.lab.example.test", backendHost: "10.10.0.1", kasmPort: 6090},
+		"out of cidr":      {instanceName: "req-1", desktopHostname: "box-vnc.lab.example.test", backendHost: "10.20.0.5", kasmPort: 6090},
+		"loopback":         {instanceName: "req-1", desktopHostname: "box-vnc.lab.example.test", backendHost: "127.0.0.1", kasmPort: 6090},
+		"invalid hostname": {instanceName: "req-1", desktopHostname: "bad host!", backendHost: "10.10.0.5", kasmPort: 6090},
+		"port zero":        {instanceName: "req-1", desktopHostname: "box-vnc.lab.example.test", backendHost: "10.10.0.5", kasmPort: 0},
+		"port too high":    {instanceName: "req-1", desktopHostname: "box-vnc.lab.example.test", backendHost: "10.10.0.5", kasmPort: 70000},
+	} {
+		if err := w.writeDesktopRoute(bad); err == nil {
+			t.Errorf("%s: writeDesktopRoute accepted invalid spec %+v", name, bad)
+		}
+	}
+
+	good := desktopRoute{instanceName: "req-ok", desktopHostname: "box-vnc.lab.example.test", backendHost: "10.10.0.5", kasmPort: 6090}
+	if err := w.writeDesktopRoute(good); err != nil {
+		t.Fatalf("valid desktop route rejected: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(dir, desktopRouteFileName(good.instanceName)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Errorf("mode = %v, want 0644", info.Mode().Perm())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("routes dir entries = %d (%v), want 1 (atomic rename left temp files?)", len(entries), err)
 	}
 }

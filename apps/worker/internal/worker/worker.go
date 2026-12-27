@@ -1,6 +1,6 @@
 // Package worker is the host-side provisioning loop: it leases
-// provision_jobs from Postgres and drives Incus, Cloudflare DNS and IPv6
-// assignment for each tenant box.
+// provision_jobs from Postgres and drives the compute Runtime, Cloudflare DNS
+// and IPv6 assignment for each tenant box.
 package worker
 
 import (
@@ -48,13 +48,21 @@ type Config struct {
 	// GatewaySourceIP is the gateway's upstream source address
 	// (SSH_GATEWAY_SOURCE_IP); the zero Addr when unset.
 	GatewaySourceIP netip.Addr
+	// WorkerKey is an optional pinned worker SSH key (e.g. for SSH-backed
+	// Proxmox LXC exec) included in root.keys so the SSH baseline never
+	// locks the worker out.
+	WorkerKey GatewayKey
+	// TenantCIDR, when valid, restricts Traefik backend IPv4 addresses
+	// (app routes and desktop routes) to this prefix. Zero means unrestricted
+	// (still rejecting loopback, link-local, unspecified, and GatewaySourceIP).
+	TenantCIDR netip.Prefix
 }
 
 // Worker runs jobs one at a time.
 type Worker struct {
-	cfg   Config
-	db    *pgxpool.Pool
-	incus Incus
+	cfg     Config
+	db      *pgxpool.Pool
+	runtime Runtime
 	// dns is nil without a Cloudflare token: AAAA records and the public
 	// DNS readiness check are skipped.
 	dns DNS
@@ -73,18 +81,18 @@ type Worker struct {
 	sshBaseline string
 }
 
-func New(cfg Config, db *pgxpool.Pool, incus Incus, dns DNS, logger *log.Logger) *Worker {
+func New(cfg Config, db *pgxpool.Pool, runtime Runtime, dns DNS, logger *log.Logger) *Worker {
 	return &Worker{
 		cfg:         cfg,
 		db:          db,
-		incus:       incus,
+		runtime:     runtime,
 		dns:         dns,
 		log:         logger,
 		stop:        make(chan struct{}),
 		wake:        make(chan struct{}, 1),
 		execWake:    make(chan struct{}, 1),
 		probeTCP:    tcpConnects,
-		sshBaseline: sshBaselineScript(cfg.GatewayKey, cfg.GatewaySourceIP),
+		sshBaseline: sshBaselineScript(cfg.GatewayKey, cfg.GatewaySourceIP, cfg.WorkerKey),
 	}
 }
 
@@ -177,7 +185,11 @@ func (w *Worker) Run() error {
 		defer close(sshReconcile)
 		w.runSSHReconcile(ctx)
 	}()
-	w.log.Printf("worker up (%s): listening + polling provision_jobs", w.cfg.Env)
+	if w.runtime != nil && w.runtime.Capabilities().Name != "" {
+		w.log.Printf("worker up (%s, %s): listening + polling provision_jobs", w.cfg.Env, w.runtime.Capabilities().Name)
+	} else {
+		w.log.Printf("worker up (%s): listening + polling provision_jobs", w.cfg.Env)
+	}
 	for !w.shuttingDown() {
 		if err := w.tick(ctx); err != nil {
 			w.log.Printf("worker loop error: %v", err)
@@ -201,7 +213,7 @@ func (w *Worker) tick(ctx context.Context) error {
 		return nil
 	}
 	// Env scoping: leave other-env jobs queued for their own worker. No
-	// Incus/DB request state touched — just requeue the lease.
+	// runtime/DB request state touched — just requeue the lease.
 	req, err := w.loadRequest(ctx, j.requestID)
 	if err != nil {
 		return err
@@ -221,6 +233,33 @@ func (w *Worker) envMatches(subdomain string) bool {
 		return true
 	}
 	return subdomain == w.cfg.BaseDomain || strings.HasSuffix(subdomain, "."+w.cfg.BaseDomain)
+}
+
+// validTenantIPv4 parses ip as a plain IPv4 address suitable for a tenant
+// backend: never loopback, link-local, or unspecified, and inside cidr when
+// cidr is valid.
+func validTenantIPv4(cidr netip.Prefix, ip string) (string, bool) {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || !addr.Is4() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
+		return "", false
+	}
+	if cidr.IsValid() && !cidr.Contains(addr) {
+		return "", false
+	}
+	return addr.String(), true
+}
+
+// checkTenantIPv4 enforces validTenantIPv4 against TenantCIDR and also
+// excludes GatewaySourceIP when set to a valid IPv4 address.
+func (w *Worker) checkTenantIPv4(ip string) (string, bool) {
+	clean, ok := validTenantIPv4(w.cfg.TenantCIDR, ip)
+	if !ok {
+		return "", false
+	}
+	if gw := w.cfg.GatewaySourceIP.Unmap(); gw.IsValid() && gw.Is4() && clean == gw.String() {
+		return "", false
+	}
+	return clean, true
 }
 
 // Env placement: dev rows (subdomain under dev.homehost.risktozero.sh, the

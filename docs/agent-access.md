@@ -7,11 +7,12 @@ without a GUI. The same token unlocks three entry points:
 - the **`homehost` CLI** (`apps/cli`, a static Go binary),
 - the token **REST API** under `/api/machines`, which both of them use.
 
-Commands run through the host worker and the Incus API (`incus exec` and
-the Incus file API), so access works for containers and VMs alike, needs
-no guest changes, and needs no IPv6 on the agent's machine. It is
-non-interactive: stdin is closed and there is no PTY. People keep using
-`ssh root@<hostname>` for interactive shells.
+Commands run through the host worker and the configured `worker.Runtime`:
+Proxmox VMs use the QEMU Guest Agent through the PVE API, while Proxmox
+containers use the worker's pinned SSH key and stored `ssh_host_keys`.
+Access works for containers and VMs alike and needs no IPv6 on the agent's
+machine. It is non-interactive: stdin is closed and there is no PTY. People
+keep using `ssh root@<hostname>` for interactive shells.
 
 ## Tokens
 
@@ -36,6 +37,12 @@ The session routes are:
   - `machines:exec`: run commands and read or write files.
   - `machines:power`: start or stop a machine through the existing
     provision_jobs actions.
+  - `machines:provision`: create, delete and retry failed setup for machines
+    owned by the token's user.
+  - `machines:approve`: approve or reject pending requests and retry failed
+    provisioning. Operator-role tokens only.
+  - `machines:services`: expose a box HTTP port, and list or operate managed
+    services on a machine owned by the token's user.
 - `machineIds` lists specific machines. `null` means every machine the owner
   has, now or later.
 - Expiry is required, 1 to 90 days. Each user can hold at most 20 active
@@ -61,30 +68,49 @@ says which check failed.
 `machine` is a machine id or its name. A name must be unique among the
 machines the token can see, otherwise the call returns `409 ambiguous_machine`.
 
-| Route                                     | Scope            | Body -> result                                   |
-| ----------------------------------------- | ---------------- | ------------------------------------------------ |
-| `GET /api/machines`                       | `machines:read`  | -> `AgentMachineListResponse` (non-deleted only) |
-| `GET /api/machines/:machine`              | `machines:read`  | -> `AgentMachine`                                |
-| `POST /api/machines/:machine/exec`        | `machines:exec`  | `ExecBody` -> `ExecResult`                       |
-| `POST /api/machines/:machine/files/read`  | `machines:exec`  | `ReadFileBody` -> `FileReadResult`               |
-| `POST /api/machines/:machine/files/write` | `machines:exec`  | `WriteFileBody` -> `FileWriteResult`             |
-| `POST /api/machines/:machine/power`       | `machines:power` | `PowerBody` -> `AgentMachine`                    |
+| Route                                                   | Scope                | Body -> result                                    |
+| ------------------------------------------------------- | -------------------- | ------------------------------------------------- |
+| `GET /api/token`                                        | none                 | -> `TokenInfoResponse` (identity, scopes, expiry) |
+| `GET /api/machines`                                     | `machines:read`      | -> `AgentMachineListResponse` (non-deleted only)  |
+| `GET /api/machines/:machine`                            | `machines:read`      | -> `AgentMachine`                                 |
+| `POST /api/machines`                                    | `machines:provision` | `CreateRequestBody` -> `201 AgentMachine`         |
+| `DELETE /api/machines/:machine`                         | `machines:provision` | -> `204`; live machines queue teardown            |
+| `POST /api/machines/:machine/setup/retry`               | `machines:provision` | -> `AgentMachine`                                 |
+| `POST /api/machines/:machine/decision`                  | `machines:approve`   | `DecisionBody` -> `AgentMachine` (operator only)  |
+| `POST /api/machines/:machine/retry`                     | `machines:approve`   | -> `AgentMachine` (operator only)                 |
+| `PUT /api/machines/:machine/web`                        | `machines:services`  | `SetBoxWebBody` -> `AgentMachine`                 |
+| `GET /api/machines/:machine/services`                   | `machines:services`  | -> `ServiceListResponse`                          |
+| `POST /api/machines/:machine/services`                  | `machines:services`  | `CreateServiceBody` -> `201 ManagedService`       |
+| `POST /api/machines/:machine/services/:service/actions` | `machines:services`  | `ServiceActionBody` -> `ManagedService`           |
+| `PUT /api/machines/:machine/services/:service/port`     | `machines:services`  | `SetServicePortBody` -> `ManagedService`          |
+| `GET /api/machines/:machine/services/:service/logs`     | `machines:services`  | -> `ServiceLogs`                                  |
+| `DELETE /api/machines/:machine/services/:service`       | `machines:services`  | -> `204`                                          |
+| `POST /api/machines/:machine/exec`                      | `machines:exec`      | `ExecBody` -> `ExecResult`                        |
+| `POST /api/machines/:machine/files/read`                | `machines:exec`      | `ReadFileBody` -> `FileReadResult`                |
+| `POST /api/machines/:machine/files/write`               | `machines:exec`      | `WriteFileBody` -> `FileWriteResult`              |
+| `POST /api/machines/:machine/power`                     | `machines:power`     | `PowerBody` -> `AgentMachine`                     |
 
 Errors use the usual `{ error, code }` shape:
 
-| Status | Code                  | Meaning                                                                   |
-| ------ | --------------------- | ------------------------------------------------------------------------- |
-| 401    | `unauthorized`        | missing, malformed, unknown, revoked or expired token; owner not approved |
-| 403    | `scope_required`      | the token lacks the route's scope                                         |
-| 404    | `not_found`           | the machine is not visible to this token                                  |
-| 404    | `file_not_found`      | read path does not exist                                                  |
-| 409    | `ambiguous_machine`   | the name matches more than one machine                                    |
-| 409    | `machine_not_running` | exec and files need a `running` machine                                   |
-| 409    | `conflict`            | the power action does not fit the machine's state, or one is queued       |
-| 409    | `is_directory`        | read path is a directory                                                  |
-| 429    | `exec_busy`           | this token already has 4 operations queued or running                     |
-| 502    | `exec_failed`         | the worker could not run the operation                                    |
-| 504    | `exec_timeout`        | no worker finished it in time                                             |
+| Status | Code                    | Meaning                                                                                                                                                                |
+| ------ | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 401    | `unauthorized`          | missing, malformed, unknown, revoked or expired token; owner not approved                                                                                              |
+| 400    | `invalid`               | body or setup failed validation                                                                                                                                        |
+| 403    | `scope_required`        | the token lacks the route's scope                                                                                                                                      |
+| 403    | `forbidden`             | `machines:approve` was presented by a non-operator token                                                                                                               |
+| 404    | `not_found`             | the machine is not visible to this token                                                                                                                               |
+| 404    | `file_not_found`        | read path does not exist                                                                                                                                               |
+| 409    | `ambiguous_machine`     | the name matches more than one machine                                                                                                                                 |
+| 409    | `machine_not_running`   | exec and files need a `running` machine                                                                                                                                |
+| 409    | `conflict`              | the power action does not fit the machine's state, or one is queued                                                                                                    |
+| 409    | `token_pinned`          | a token with `machineIds` cannot create a new machine                                                                                                                  |
+| 409    | service codes           | `service_exists`, `service_limit`, `runtime_mismatch`, `setup_not_done`, `machine_not_running`, `env_missing`, `busy`, `not_deployed`, `no_port`, `web_hostname_taken` |
+| 429    | `quota`, `gpu_capacity` | provisioning quota or GPU capacity is exhausted                                                                                                                        |
+| 429    | `ops_busy`              | the user already has 4 panel service operations in flight                                                                                                              |
+| 409    | `is_directory`          | read path is a directory                                                                                                                                               |
+| 429    | `exec_busy`             | this token already has 4 operations queued or running                                                                                                                  |
+| 502    | `exec_failed`           | the worker could not run the operation                                                                                                                                 |
+| 504    | `exec_timeout`          | no worker finished it in time                                                                                                                                          |
 
 A non-zero exit code is a successful call (`200`, with `exitCode` set). A
 command killed at its timeout returns `200` with `timedOut: true` and
@@ -111,9 +137,11 @@ command killed at its timeout returns `200` with `timedOut: true` and
 3. It runs the operation once (never retried):
    - command: `/bin/sh -c <command>` as root, with `cwd`, stdin closed,
      killed at `timeout_ms`;
-   - files: the Incus file API, so file content never travels as argv.
-     It stores up to `max_bytes` per stream (the tail for commands, the head
-     for file reads) plus truncation flags, then sets `done`, or `failed` with
+   - files: QEMU Guest Agent file writes (chunked above the QGA payload
+     limit) for VMs, or the pinned SSH file path for containers, so file
+     content never travels as argv. It stores up to `max_bytes` per stream
+     (the tail for commands, the head for file reads) plus truncation flags,
+     then sets `done`, or `failed` with
      a stable code (`machine_not_running`, `file_not_found`, `is_directory`,
      `exec_failed`, `worker_restarted`, `expired`). `input` is cleared. The
      update trigger sends `NOTIFY machine_exec_done`.
@@ -142,16 +170,30 @@ It implements `initialize` (protocol `2025-06-18`, capability `tools`),
 `notifications/initialized` (`202`, no body), `ping`, `tools/list` and
 `tools/call`. Any other method returns JSON-RPC `-32601`.
 
-| Tool             | Arguments                                          | Scope            |
-| ---------------- | -------------------------------------------------- | ---------------- |
-| `list_machines`  | none                                               | `machines:read`  |
-| `machine_status` | `machine`                                          | `machines:read`  |
-| `run_command`    | `machine`, `command`, `cwd?`, `timeoutSeconds?`    | `machines:exec`  |
-| `read_file`      | `machine`, `path`, `maxBytes?`                     | `machines:exec`  |
-| `write_file`     | `machine`, `path`, `content`, `encoding?`, `mode?` | `machines:exec`  |
-| `set_power`      | `machine`, `action` (`start`/`stop`)               | `machines:power` |
+| Tool                | Arguments                                                                   | Scope                |
+| ------------------- | --------------------------------------------------------------------------- | -------------------- |
+| `list_machines`     | none                                                                        | `machines:read`      |
+| `machine_status`    | `machine`                                                                   | `machines:read`      |
+| `run_command`       | `machine`, `command`, `cwd?`, `timeoutSeconds?`                             | `machines:exec`      |
+| `read_file`         | `machine`, `path`, `maxBytes?`                                              | `machines:exec`      |
+| `write_file`        | `machine`, `path`, `content`, `encoding?`, `mode?`                          | `machines:exec`      |
+| `set_power`         | `machine`, `action` (`start`/`stop`)                                        | `machines:power`     |
+| `create_machine`    | `name`, `planId`, `recipeId?`, `sshPubkey?`, `desktopEnv?`, `eulaAccepted?` | `machines:provision` |
+| `delete_machine`    | `machine`                                                                   | `machines:provision` |
+| `retry_setup`       | `machine`                                                                   | `machines:provision` |
+| `decide_machine`    | `machine`, `decision` (`approve`/`reject`), `reason?`                       | `machines:approve`   |
+| `retry_provision`   | `machine`                                                                   | `machines:approve`   |
+| `set_web_address`   | `machine`, `hostname`, `port`                                               | `machines:services`  |
+| `list_services`     | `machine`                                                                   | `machines:services`  |
+| `create_service`    | `machine`, `body`                                                           | `machines:services`  |
+| `service_action`    | `machine`, `service`, `action`                                              | `machines:services`  |
+| `set_service_port`  | `machine`, `service`, `port`                                                | `machines:services`  |
+| `read_service_logs` | `machine`, `service`                                                        | `machines:services`  |
+| `delete_service`    | `machine`, `service`                                                        | `machines:services`  |
 
-`tools/list` only lists the tools the token's scopes allow. Tool failures
+`tools/list` only lists the tools the token's scopes allow. A token with only
+`machines:read` and `machines:exec` sees exactly the five read/exec tools.
+Tool failures
 (scope, machine, exec errors) come back as a tool result with
 `isError: true` and the same `{ error, code }` text. An invalid token is
 HTTP `401`. Every result carries both `structuredContent` and a JSON text
@@ -213,7 +255,7 @@ Installed copies see the new version within a day. For local builds,
 ### Commands
 
 ```text
-homehost login [--url https://<panel>]     # reads the token from stdin, checks it, saves ~/.config/homehost/cli.json (0600)
+homehost login [--url https://<panel>]     # reads the token from stdin, checks GET /api/token, saves ~/.config/homehost/cli.json (0600)
 homehost logout
 homehost machines                          # table: name, kind, status, hostname
 homehost status <machine>
@@ -221,13 +263,59 @@ homehost exec [--cwd DIR] [--timeout SEC] <machine> -- <command...>
 homehost cat <machine> <path>              # file bytes to stdout
 homehost put [--mode 0644] <machine> <local-file|-> <path>
 homehost start|stop <machine>
+homehost create --name NAME --plan PLAN [--recipe RECIPE] [--ssh-pubkey KEY] [--desktop-env ENV] [--eula]
+homehost delete <machine>
+homehost retry-setup <machine>
+homehost approve <machine> [--reason TEXT]
+homehost reject <machine> [--reason TEXT]
+homehost retry <machine>
+homehost web <machine> <hostname> <port>
+homehost web --clear <machine>
+homehost services <machine>
+homehost service-create <machine> --name NAME --template ID
+homehost service-action <machine> <service> <deploy|start|stop|restart>
+homehost service-port <machine> <service> <port|none>
+homehost service-logs <machine> <service>
+homehost service-delete <machine> <service>
 homehost mcp-config                        # prints the MCP client snippet for this URL
 homehost update [--check]                  # install the newest release in place
 ```
 
 `HOMEHOST_URL` and `HOMEHOST_TOKEN` override the saved config. `homehost exec`
 prints stdout and stderr to the matching streams and exits with the remote
-exit code (`124` on timeout, `1` on API errors).
+exit code (`124` on timeout, `1` on API errors). `homehost login` now uses
+`GET /api/token`, so a token without `machines:read` can still be verified and
+saved. `homehost status` prints setup status, SSH gateway address, and box web
+exposure when present.
+
+## Box web exposure and Potluk staging
+
+`PUT /api/machines/:machine/web` (or `PUT /api/requests/:id/web` for a panel
+session) exposes one HTTP port on a running box at one lowercase DNS label
+under the panel base domain. Both `hostname` and `port` must be set, or both
+`null` to clear. The hostname must be a single label under `BASE_DOMAIN` and
+cannot collide with an existing box subdomain, desktop hostname, box web
+hostname, managed-service hostname, or custom-domain claim; `ssh.<base>` is
+reserved. The worker renders `box-<requestID>` and `box-<requestID>-http`
+routers in `apps-<WORKER_ENV>.yml` pointing at `http://<box IPv4>:<port>`.
+The wildcard `*.<base>` DNS record already reaches the edge, so no new DNS
+record is needed.
+
+Potluk staging uses this box-level exposure rather than a managed-service row,
+because its runner-managed Compose stack is not a Homehost service. Create an
+operator-owned token with `machines:provision`, `machines:approve`, and
+`machines:services`, then:
+
+```sh
+homehost create --name potluk-staging --plan vm-medium --recipe docker
+homehost approve potluk-staging
+homehost status potluk-staging        # wait for status running and setupStatus done
+homehost web potluk-staging potluk-staging.homehost.risktozero.sh 8080
+```
+
+The worker then serves `https://potluk-staging.homehost.risktozero.sh` from
+the box's IPv4 on port `8080`. Managed-service env values and custom-domain
+verification remain session-only and are not exposed through bearer tokens.
 
 ## Later: Android emulators
 

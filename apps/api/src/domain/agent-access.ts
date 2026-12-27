@@ -280,6 +280,7 @@ export const enqueueExec = (input: {
   operation: ExecOperation;
   maxBytes: number;
   timeoutMs: number;
+  maxConcurrency?: number;
 }): Effect.Effect<string, ExecBusy | DbFailure, DatabaseTag> =>
   Effect.flatMap(
     withDb((db) =>
@@ -308,9 +309,11 @@ export const enqueueExec = (input: {
               inArray(schema.machineExecs.status, ["queued", "running"]),
             ),
           );
-        const cap = owner.tokenId
-          ? EXEC_CONCURRENCY_PER_TOKEN
-          : EXEC_CONCURRENCY_PER_USER_PANEL;
+        const cap =
+          input.maxConcurrency ??
+          (owner.tokenId
+            ? EXEC_CONCURRENCY_PER_TOKEN
+            : EXEC_CONCURRENCY_PER_USER_PANEL);
         if ((active?.n ?? 0) >= cap) return false;
         const operation = input.operation;
         await tx.insert(schema.machineExecs).values({
@@ -392,6 +395,7 @@ export const executeExec = (
     operation: ExecOperation;
     maxBytes: number;
     timeoutMs: number;
+    maxConcurrency?: number;
   },
 ): Effect.Effect<
   ExecRow,

@@ -152,7 +152,10 @@ const managed = (
             rows.map((r) => r.id),
           ),
         )
-        .orderBy(asc(schema.serviceDomains.createdAt), asc(schema.serviceDomains.id)),
+        .orderBy(
+          asc(schema.serviceDomains.createdAt),
+          asc(schema.serviceDomains.id),
+        ),
     );
     return rows.map((row) =>
       toManagedService(
@@ -235,7 +238,8 @@ export const reconcileService = (
       return yield* finishDeploy(row, { status: "failed", error: "unknown" });
     }
     let exec = yield* readExec(row.opExecId);
-    if (!exec) return yield* finishDeploy(row, { status: "failed", error: "unknown" });
+    if (!exec)
+      return yield* finishDeploy(row, { status: "failed", error: "unknown" });
     if (!isExecFinished(exec)) {
       const age = Date.now() - exec.createdAt.getTime();
       if (age <= exec.timeoutMs + EXEC_QUEUE_GRACE_MS) return row;
@@ -256,6 +260,7 @@ interface LoadedService {
 const loadService = (
   userId: string,
   id: string,
+  requestId?: string,
 ): Effect.Effect<LoadedService, BoxNotFound | DbFailure, DatabaseTag> =>
   Effect.gen(function* () {
     const [found] = yield* withDb((db) =>
@@ -274,6 +279,7 @@ const loadService = (
             eq(schema.services.id, id),
             eq(schema.services.userId, userId),
             ne(schema.serverRequests.status, "deleted"),
+            requestId ? eq(schema.services.requestId, requestId) : undefined,
           ),
         )
         .limit(1),
@@ -288,7 +294,10 @@ const requireRunning = (machine: MachineRow) =>
     ? Effect.void
     : Effect.fail(new BoxConflict({ code: "machine_not_running" }));
 
-const update = (id: string, set: Partial<typeof schema.services.$inferInsert>) =>
+const update = (
+  id: string,
+  set: Partial<typeof schema.services.$inferInsert>,
+) =>
   Effect.map(
     withDb((db) =>
       db
@@ -538,12 +547,16 @@ const control = (
     if (service.status === "deploying")
       return yield* new BoxConflict({ code: "busy" });
     yield* requireRunning(machine);
-    if (!service.deployedAt) return yield* new BoxConflict({ code: "not_deployed" });
+    if (!service.deployedAt)
+      return yield* new BoxConflict({ code: "not_deployed" });
     const box = boxOf(waiter, machine);
     yield* box.prepare();
     const done = yield* box.hh(["service-ctl", service.name, action]);
     if (done.exitCode === 23)
-      return yield* update(service.id, { status: "failed", error: "start_failed" });
+      return yield* update(service.id, {
+        status: "failed",
+        error: "start_failed",
+      });
     yield* expectExit0(done);
     return yield* update(service.id, {
       status: action === "stop" ? "stopped" : "running",
@@ -553,10 +566,19 @@ const control = (
 
 export const runServiceAction = (
   waiter: ExecSubscriber,
-  input: { user: PortalUser; id: string; action: ServiceAction },
+  input: {
+    user: PortalUser;
+    id: string;
+    action: ServiceAction;
+    requestId?: string;
+  },
 ): Effect.Effect<ManagedService, ServiceError, DatabaseTag> =>
   Effect.gen(function* () {
-    const { service, machine } = yield* loadService(input.user.id, input.id);
+    const { service, machine } = yield* loadService(
+      input.user.id,
+      input.id,
+      input.requestId,
+    );
     const next =
       input.action === "deploy"
         ? yield* deploy(waiter, service, machine)
@@ -615,10 +637,14 @@ export const setServiceEnv = (
 
 export const readServiceLogs = (
   waiter: ExecSubscriber,
-  input: { user: PortalUser; id: string },
+  input: { user: PortalUser; id: string; requestId?: string },
 ): Effect.Effect<ServiceLogs, ServiceError, DatabaseTag> =>
   Effect.gen(function* () {
-    const { service, machine } = yield* loadService(input.user.id, input.id);
+    const { service, machine } = yield* loadService(
+      input.user.id,
+      input.id,
+      input.requestId,
+    );
     yield* requireRunning(machine);
     const box = boxOf(waiter, machine);
     yield* box.prepare();
@@ -637,10 +663,14 @@ export const readServiceLogs = (
 
 export const deleteService = (
   waiter: ExecSubscriber,
-  input: { user: PortalUser; id: string },
+  input: { user: PortalUser; id: string; requestId?: string },
 ): Effect.Effect<void, ServiceError, DatabaseTag> =>
   Effect.gen(function* () {
-    const { service, machine } = yield* loadService(input.user.id, input.id);
+    const { service, machine } = yield* loadService(
+      input.user.id,
+      input.id,
+      input.requestId,
+    );
     if (service.status === "deploying")
       return yield* new BoxConflict({ code: "busy" });
     if (machine.status === "running") {
@@ -666,10 +696,19 @@ export const deleteService = (
  */
 export const setServicePort = (
   waiter: ExecSubscriber,
-  input: { user: PortalUser; id: string; body: SetServicePortInput },
+  input: {
+    user: PortalUser;
+    id: string;
+    body: SetServicePortInput;
+    requestId?: string;
+  },
 ): Effect.Effect<ManagedService, ServiceError, DatabaseTag> =>
   Effect.gen(function* () {
-    const { service, machine } = yield* loadService(input.user.id, input.id);
+    const { service, machine } = yield* loadService(
+      input.user.id,
+      input.id,
+      input.requestId,
+    );
     if (service.status === "deploying")
       return yield* new BoxConflict({ code: "busy" });
     const { port } = input.body;
@@ -733,7 +772,8 @@ export const addServiceDomain = (input: {
         code: "invalid",
         message: `Names under ${base} are managed for you. Use a domain you own.`,
       });
-    if (service.port === null) return yield* new BoxConflict({ code: "no_port" });
+    if (service.port === null)
+      return yield* new BoxConflict({ code: "no_port" });
     const created = yield* withDb((db) =>
       db.transaction(async (tx) => {
         // The user row lock serializes the duplicate and limit checks
@@ -782,7 +822,10 @@ export const verifyServiceDomain = (
     const found = yield* Effect.tryPromise({
       try: async () => {
         const [txt, a, aaaa, edgeA, edgeAaaa] = await Promise.all([
-          dns.lookup(`${SERVICE_DOMAIN_VERIFY_LABEL}.${domain.hostname}`, "TXT"),
+          dns.lookup(
+            `${SERVICE_DOMAIN_VERIFY_LABEL}.${domain.hostname}`,
+            "TXT",
+          ),
           dns.lookup(domain.hostname, "A"),
           dns.lookup(domain.hostname, "AAAA"),
           dns.lookup(service.hostname, "A"),

@@ -17,7 +17,7 @@ func provisionLeased(t *testing.T, db *pgxpool.Pool, requestID string) *job {
 	t.Helper()
 	ctx := context.Background()
 	w := New(Config{ProvisionAttempts: 5, BootTimeout: time.Minute, RoutesDir: os.TempDir()},
-		db, &bootingIncus{hostKeyOutput: keyLine(ed25519Key(t)) + "\n"}, nil, log.New(io.Discard, "", 0))
+		db, &bootingRuntime{hostKeyOutput: keyLine(ed25519Key(t)) + "\n"}, nil, log.New(io.Discard, "", 0))
 	w.probeTCP = func(context.Context, string, int) bool { return true }
 	if _, err := db.Exec(ctx, `INSERT INTO provision_jobs (request_id, action) VALUES ($1, 'provision')`, requestID); err != nil {
 		t.Fatal(err)

@@ -26,6 +26,22 @@ Usage:
   homehost put [--mode 0644] <machine> <local-file|-> <path>
   homehost start <machine>                         start a stopped machine
   homehost stop <machine>                          stop a running machine
+  homehost create --name NAME --plan PLAN [--recipe RECIPE] [--ssh-pubkey KEY] [--desktop-env ENV] [--eula]
+                                                   create a machine request
+  homehost delete <machine>                        delete a machine you own
+  homehost retry-setup <machine>                   retry failed setup on a running machine
+  homehost approve <machine> [--reason TEXT]       approve a pending machine request (operator)
+  homehost reject <machine> [--reason TEXT]        reject a pending machine request (operator)
+  homehost retry <machine>                         retry provisioning (operator)
+  homehost web <machine> <hostname> <port>         expose a box port under the panel base domain
+  homehost web --clear <machine>                   remove a box web exposure
+  homehost services <machine>                      list managed services on a machine
+  homehost service-create <machine> --name NAME --template ID
+                                                   create a managed service from a template
+  homehost service-action <machine> <service> <deploy|start|stop|restart>
+  homehost service-port <machine> <service> <port|none>
+  homehost service-logs <machine> <service>
+  homehost service-delete <machine> <service>
   homehost mcp-config                              print MCP client setup for this panel
   homehost update [--check]                        install the latest release in place
   homehost version
@@ -124,6 +140,32 @@ func (a *app) run(args []string) int {
 		code, err = a.cmdPower("start", rest)
 	case "stop":
 		code, err = a.cmdPower("stop", rest)
+	case "create":
+		code, err = a.cmdCreate(rest)
+	case "delete":
+		code, err = a.cmdDelete(rest)
+	case "retry-setup":
+		code, err = a.cmdRetrySetup(rest)
+	case "approve":
+		code, err = a.cmdDecision("approve", rest)
+	case "reject":
+		code, err = a.cmdDecision("reject", rest)
+	case "retry":
+		code, err = a.cmdRetry(rest)
+	case "web":
+		code, err = a.cmdWeb(rest)
+	case "services":
+		code, err = a.cmdServices(rest)
+	case "service-create":
+		code, err = a.cmdServiceCreate(rest)
+	case "service-action":
+		code, err = a.cmdServiceAction(rest)
+	case "service-port":
+		code, err = a.cmdServicePort(rest)
+	case "service-logs":
+		code, err = a.cmdServiceLogs(rest)
+	case "service-delete":
+		code, err = a.cmdServiceDelete(rest)
 	case "mcp-config":
 		code, err = a.cmdMCPConfig(rest)
 	case "update":

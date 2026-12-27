@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -100,7 +99,7 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 	if name == "" {
 		name = instanceNameOf(req.id, req.subdomain)
 	}
-	if err := w.incus.EnsureProject(ctx, project); err != nil {
+	if err := w.runtime.EnsureProject(ctx, project); err != nil {
 		return err
 	}
 	if req.status == "approved" {
@@ -112,21 +111,29 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 		}
 	}
 	// Idempotent launch: a crashed earlier attempt may have left a partial instance.
-	_ = w.incus.Delete(ctx, project, name)
-
-	isVM := plan.Kind == "vm"
-	spec := LaunchSpec{
-		Image: plan.Image,
-		VM:    isVM,
-		Config: map[string]string{
-			"limits.cpu":    strconv.Itoa(plan.CPU),
-			"limits.memory": fmt.Sprintf("%dMiB", plan.MemoryMb),
-		},
-		RootSizeGiB: plan.DiskGb,
-		GPU:         plan.GPU,
+	_ = w.runtime.Delete(ctx, project, name)
+	if err := w.clearSSHHostKeys(ctx, req.id); err != nil {
+		return err
 	}
-	if !isVM {
-		spec.Config["security.nesting"] = "true"
+
+	caps := w.runtime.Capabilities()
+	isVM := plan.Kind == "vm"
+	ipv6 := contract.Ipv6ForInstance(w.cfg.IPv6Prefix, req.id)
+	ipv6Gw := ""
+	if ipv6 != "" {
+		ipv6Gw = gatewayOf(w.cfg.IPv6Prefix)
+	}
+	spec := LaunchSpec{
+		Image:       plan.Image,
+		VM:          isVM,
+		CPU:         plan.CPU,
+		MemoryMiB:   plan.MemoryMb,
+		RootSizeGiB: plan.DiskGb,
+		Nesting:     !isVM,
+		GPU:         plan.GPU,
+		SSHPubkey:   deref(req.sshPubkey),
+		IPv6:        ipv6,
+		IPv6Gateway: ipv6Gw,
 	}
 
 	// The API stores desktop_env/hostname/port on the row (migration 0010);
@@ -151,41 +158,43 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 	}
 	bakeDesktop := desktop != nil && desktopEnv == "ubuntu-xfce"
 
-	// SSH access for every plan: VMs via cloud-init user-data at launch,
-	// containers via in-guest sshd setup after boot (they ignore cloud-init),
-	// both re-checked by the keys-only baseline once reachable. Access is
+	// SSH access for every plan: VMs via cloud-init user-data at launch (or
+	// provider-native cloud-init), containers via in-guest sshd setup after
+	// boot, both re-checked by the keys-only baseline once reachable. Access is
 	// decided at launch: deleted-while-queued requests never mint secrets.
 	// The box never gets the password: only the gateway checks its hash, and
 	// the plaintext persists for its one dashboard read.
 	if err := w.setSSHPassword(ctx, req.id, newPassword()); err != nil {
 		return err
 	}
-	var ipv6 string
+	var desktopPassword *string
 	if isVM {
-		userData := buildUserData(deref(req.sshPubkey), w.cfg.GatewayKey)
 		// The desktop gets its own persistent secret (desktop_password),
 		// independent of the one-read root OTP. The panel proxy injects it as
 		// Basic auth; the browser never sees it.
-		var desktopPassword *string
 		if bakeDesktop {
 			desktopPassword = new(newPassword())
-			var err error
-			if userData, err = appendDesktopToUserData(userData, *desktop, desktop.User, *desktopPassword); err != nil {
-				return err
-			}
 		}
-		spec.Config["user.user-data"] = userData
-		// Static v6 from the routed prefix; skipped entirely on v4-only hosts.
-		ipv6 = contract.Ipv6ForInstance(w.cfg.IPv6Prefix, req.id)
-		if ipv6 != "" {
-			spec.Config["user.network-config"] = buildNetConfig(ipv6, gatewayOf(w.cfg.IPv6Prefix))
+		if caps.CloudInitUserData {
+			userData := buildUserData(deref(req.sshPubkey), w.cfg.GatewayKey)
+			if bakeDesktop {
+				var err error
+				if userData, err = appendDesktopToUserData(userData, *desktop, desktop.User, *desktopPassword); err != nil {
+					return err
+				}
+			}
+			spec.UserData = userData
+			// Static v6 from the routed prefix; skipped entirely on v4-only hosts.
+			if ipv6 != "" {
+				spec.NetworkConfig = buildNetConfig(ipv6, ipv6Gw)
+			}
 		}
 		if err := w.setDesktopPassword(ctx, req.id, desktopPassword); err != nil {
 			return err
 		}
 	}
 	j.timer.mark("prepare")
-	if err := w.incus.Launch(ctx, project, name, spec); err != nil {
+	if err := w.runtime.Launch(ctx, project, name, spec); err != nil {
 		return err
 	}
 	j.timer.mark("launch")
@@ -196,17 +205,43 @@ func (w *Worker) provision(ctx context.Context, req *request, plan *contract.Pla
 	j.timer.mark("boot")
 	if !isVM {
 		// A nonzero guest exit fails the attempt so the attempts-capped
-		// requeue covers apt flakes. Containers get the same static v6 as
-		// VMs, applied in-guest.
-		containerIPv6 := contract.Ipv6ForInstance(w.cfg.IPv6Prefix, req.id)
-		if containerIPv6 != "" {
-			ipv6 = containerIPv6
+		// requeue covers apt flakes. When the hypervisor manages container
+		// networking (e.g. Proxmox LXC over SSH), wait for sshd on the guest
+		// IPv4 before dialing so first-boot host-key generation finishes
+		// binding :22 first.
+		scriptIPv6 := ipv6
+		if caps.ContainerNetworkManaged {
+			scriptIPv6 = ""
+			err := pollChecks(ctx, []readinessCheck{{
+				failure: fmt.Sprintf("container sshd not reachable at %s:22", ipv4),
+				run: func(ctx context.Context) (bool, error) {
+					return w.probeTCP(ctx, ipv4, 22), nil
+				},
+			}}, w.cfg.ReadyTimeout, 2*time.Second)
+			if err != nil {
+				return err
+			}
 		}
-		script := containerSSHScript(deref(req.sshPubkey), containerIPv6, w.cfg.IPv6Prefix, w.sshBaseline)
+		script := containerSSHScript(deref(req.sshPubkey), scriptIPv6, w.cfg.IPv6Prefix, w.sshBaseline)
 		if _, err := w.runGuestScript(ctx, project, name, "sshd setup", script, 5*time.Minute); err != nil {
 			return err
 		}
 		j.timer.mark("container_ssh")
+	} else if bakeDesktop && !caps.CloudInitUserData {
+		script, err := desktopBootstrapScript(*desktop, desktop.User, desktopPasswordFile)
+		if err != nil {
+			return err
+		}
+		pwCtx, pwCancel := context.WithTimeout(ctx, time.Minute)
+		pwErr := w.runtime.WriteFile(pwCtx, project, name, desktopPasswordFile, []byte(*desktopPassword+"\n"+*desktopPassword+"\n"), 0o600)
+		pwCancel()
+		if pwErr != nil {
+			return fmt.Errorf("write desktop password file: %w", pwErr)
+		}
+		if _, err := w.runGuestScript(ctx, project, name, "desktop bootstrap", script, 5*time.Minute); err != nil {
+			return err
+		}
+		j.timer.mark("desktop_bootstrap")
 	}
 	// Direct IPv6 access for every plan: no leased ports, no NAT rules.
 	if ipv6 != "" {
@@ -283,6 +318,9 @@ func (w *Worker) failProvision(ctx context.Context, req *request, j *job, messag
 	if err := w.setRequest(ctx, req.id, "approved", req.instanceName, nil); err != nil {
 		return err
 	}
+	if err := w.clearSSHHostKeys(ctx, req.id); err != nil {
+		return err
+	}
 	if err := w.emit(ctx, req.id, workerActor, "provision_failed", req.name, &message); err != nil {
 		return err
 	}
@@ -306,7 +344,7 @@ func (w *Worker) applySSHBaseline(ctx context.Context, project, name string) (st
 // outcome but exit 0 fails, quoting the output up to the host key marker
 // (the script itself never reaches the error).
 func (w *Worker) runGuestScript(ctx context.Context, project, name, what, script string, timeout time.Duration) (string, error) {
-	run := w.incus.Exec(ctx, project, name, []string{"sh", "-euc", script}, timeout)
+	run := w.runtime.Exec(ctx, project, name, []string{"sh", "-euc", script}, timeout)
 	if run.ExitCode != nil && *run.ExitCode == 0 && !run.TimedOut {
 		return run.Output, nil
 	}
@@ -318,7 +356,7 @@ func (w *Worker) runGuestScript(ctx context.Context, project, name, what, script
 		}
 	}
 	output, _, _ := strings.Cut(run.Output, hostKeysMarker)
-	return "", fmt.Errorf("incus exec %s: %s failed (%s)\n%s", name, what, reason, strings.TrimSpace(output))
+	return "", fmt.Errorf("exec %s: %s failed (%s)\n%s", name, what, reason, strings.TrimSpace(output))
 }
 
 func (w *Worker) waitForAddress(ctx context.Context, project, name string) string {
@@ -327,7 +365,7 @@ func (w *Worker) waitForAddress(ctx context.Context, project, name string) strin
 		if w.shuttingDown() {
 			return ""
 		}
-		state, err := w.incus.State(ctx, project, name)
+		state, err := w.runtime.State(ctx, project, name)
 		if err == nil && state.Status == "Running" && state.IPv4 != "" {
 			return state.IPv4
 		}
@@ -349,7 +387,7 @@ func (w *Worker) waitForReachable(ctx context.Context, req *request, ipv6 string
 	gateStart := time.Now()
 	var sshAfter, dnsAfter time.Duration
 	checks := []readinessCheck{{
-		failure: fmt.Sprintf("box not reachable at [%s]:22 (check the incusbr0 gateway)", ipv6),
+		failure: fmt.Sprintf("box not reachable at [%s]:22 (check the tenant IPv6 gateway)", ipv6),
 		run: func(ctx context.Context) (bool, error) {
 			ok := w.probeTCP(ctx, ipv6, 22)
 			if ok {
@@ -408,10 +446,10 @@ func (w *Worker) teardown(ctx context.Context, req *request, j *job) error {
 		name = instanceNameOf(req.id, req.subdomain)
 	}
 	project := projectForReq(req)
-	if err := w.incus.Delete(ctx, project, name); err != nil && !errors.Is(err, ErrNotFound) {
+	if err := w.runtime.Delete(ctx, project, name); err != nil && !errors.Is(err, ErrNotFound) {
 		// Already gone is the desired end state; any other failure (daemon
 		// down) retries unless the instance is verifiably absent.
-		exists, existsErr := w.incus.Exists(ctx, project, name)
+		exists, existsErr := w.runtime.Exists(ctx, project, name)
 		if existsErr != nil {
 			return existsErr
 		}
@@ -460,9 +498,9 @@ func (w *Worker) power(ctx context.Context, req *request, j *job, verb, to strin
 	name := *req.instanceName
 	// Idempotent verb: a retried job finds the instance already flipped and
 	// proceeds to the row update instead of failing on a redundant command.
-	state, err := w.incus.State(ctx, project, name)
+	state, err := w.runtime.State(ctx, project, name)
 	if err != nil || strings.ToLower(state.Status) != to {
-		if err := w.incus.SetPower(ctx, project, name, verb); err != nil {
+		if err := w.runtime.SetPower(ctx, project, name, verb); err != nil {
 			return err
 		}
 	}
@@ -554,7 +592,7 @@ func (w *Worker) handleSetup(ctx context.Context, j *job) error {
 		}
 		timeout := time.Duration(step.TimeoutMs) * time.Millisecond
 		for attempt := 1; ; attempt++ {
-			run := w.incus.Exec(ctx, project, instance, []string{"bash", "-euo", "pipefail", "-c", script}, timeout)
+			run := w.runtime.Exec(ctx, project, instance, []string{"bash", "-euo", "pipefail", "-c", script}, timeout)
 			if run.ExitCode != nil && *run.ExitCode == 0 && !run.TimedOut {
 				break
 			}
