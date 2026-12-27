@@ -34,6 +34,7 @@ import {
   type ManagedService,
   type PortalUser,
   type PowerInput,
+  type Quota,
   type ReadFileInput,
   type RequestStatus,
   type ServiceListResponse,
@@ -116,6 +117,8 @@ export interface AgentAccessDeps {
   version: string;
   baseDomain: string;
   sshGatewayHost: string | null;
+  operatorQuota?: Partial<Quota> | null;
+  operatorExecConcurrency?: number | null;
 }
 
 interface AgentFailure {
@@ -571,6 +574,10 @@ export function registerAgentAccess(
   ): Promise<Outcome<ExecRow>> {
     if (machine.status !== "running")
       return failure(409, "machine_not_running", "machine is not running");
+    const maxConcurrency =
+      ctx.user.role === "operator" && deps.operatorExecConcurrency
+        ? deps.operatorExecConcurrency
+        : undefined;
     return run(
       executeExec(waiter, {
         owner: { userId: ctx.token.userId, tokenId: ctx.token.id },
@@ -578,6 +585,7 @@ export function registerAgentAccess(
         operation,
         maxBytes,
         timeoutMs,
+        maxConcurrency,
       }),
     );
   }
@@ -661,6 +669,7 @@ export function registerAgentAccess(
             recipeId !== null &&
             RECIPES[recipeId].eula !== null &&
             body.eulaAccepted === true,
+          operatorQuota: deps.operatorQuota,
         }),
       );
       if (!created.ok) return created;

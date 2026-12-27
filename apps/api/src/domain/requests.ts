@@ -13,6 +13,7 @@ import type {
   Plan,
   PortalUser,
   ProvisionAction,
+  Quota,
   StoredRecipeId,
 } from "@homehost/shared";
 import * as schema from "../db/schema.js";
@@ -51,6 +52,20 @@ function isUniqueViolation(e: unknown): boolean {
   return false;
 }
 
+export function quotaForUser(
+  user: Pick<PortalUser, "role" | "tier">,
+  operatorQuota?: Partial<Quota> | null,
+): Quota {
+  const base = TIER_QUOTAS[user.tier];
+  if (user.role !== "operator" || !operatorQuota) return { ...base };
+  return {
+    servers: operatorQuota.servers ?? base.servers,
+    cpu: operatorQuota.cpu ?? base.cpu,
+    memoryMb: operatorQuota.memoryMb ?? base.memoryMb,
+    diskGb: operatorQuota.diskGb ?? base.diskGb,
+  };
+}
+
 export interface CreateInput {
   agentProposalId?: string;
   user: PortalUser;
@@ -62,6 +77,8 @@ export interface CreateInput {
   recipeId: StoredRecipeId | null;
   /** Set when the recipe's EULA was accepted with this request. */
   eulaAccepted: boolean;
+  /** Optional operator-only quota overrides. */
+  operatorQuota?: Partial<Quota> | null;
 }
 
 type CreateOutcome =
@@ -156,7 +173,7 @@ export const createRequest = (
             used.memoryMb += r.memoryMb;
             used.diskGb += r.diskGb;
           }
-          const quota = TIER_QUOTAS[input.user.tier];
+          const quota = quotaForUser(input.user, input.operatorQuota);
           if (
             used.servers + 1 > quota.servers ||
             used.cpu + input.plan.cpu > quota.cpu ||

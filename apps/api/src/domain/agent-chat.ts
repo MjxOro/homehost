@@ -13,13 +13,13 @@ import {
   QUOTA_HOLDING_STATUSES,
   SECRET_GUARD_COPY,
   SECRET_PLACEHOLDER,
-  TIER_QUOTAS,
   containsSecret,
   type AgentConversation,
   type AgentConversationSummary,
   type AgentMessage,
   type AgentToolResult,
   type PortalUser,
+  type Quota,
 } from "@homehost/shared";
 import type { Database } from "../db/client.js";
 import * as schema from "../db/schema.js";
@@ -43,6 +43,7 @@ import {
 import { ProposalBody, validateServerSetup } from "./request-validation.js";
 import type { ExecSubscriber } from "./agent-access.js";
 import { getGameConfig } from "./game-config.js";
+import { quotaForUser } from "./requests.js";
 import { reconcileService } from "./services.js";
 import { inspectRepo } from "./repo-inspect.js";
 
@@ -61,6 +62,8 @@ export interface AgentChatConfig extends ConciergeConfig {
   waiter?: ExecSubscriber;
   /** SSH gateway hostname; with it, enrolled boxes get the gateway login. */
   sshGatewayHost?: string | null;
+  /** Optional operator-only quota overrides. */
+  operatorQuota?: Partial<Quota> | null;
 }
 export class AgentProblem extends Error {
   constructor(
@@ -390,12 +393,11 @@ const TOOL_DEFS = [
   },
   {
     name: "propose_service",
-    description:
-      `Preview a bot or app to run on one of the user's ready servers and show a card for the user to add it. This does not create or run anything. spec is {kind:'template',name,templateId} | {kind:'git',name,runtime,repoUrl,repoRef?,install?,start,env:[{key,secret,required,description}],port?} | {kind:'paste',name,runtime,files:[{path,content}],install?,start,env,port?}. port (1-65535) is optional for git and paste: set it for a web app, which must listen on 0.0.0.0:$PORT (the panel sets PORT) and then gets a public https address; leave it out for a bot. templateId is one of: ${Object.entries(
-        SERVICE_TEMPLATES,
-      )
-        .map(([id, t]) => `${id} (${t.label}, runtime ${t.runtime})`)
-        .join(", ")}. Never put secret values in it; list them in env.`,
+    description: `Preview a bot or app to run on one of the user's ready servers and show a card for the user to add it. This does not create or run anything. spec is {kind:'template',name,templateId} | {kind:'git',name,runtime,repoUrl,repoRef?,install?,start,env:[{key,secret,required,description}],port?} | {kind:'paste',name,runtime,files:[{path,content}],install?,start,env,port?}. port (1-65535) is optional for git and paste: set it for a web app, which must listen on 0.0.0.0:$PORT (the panel sets PORT) and then gets a public https address; leave it out for a bot. templateId is one of: ${Object.entries(
+      SERVICE_TEMPLATES,
+    )
+      .map(([id, t]) => `${id} (${t.label}, runtime ${t.runtime})`)
+      .join(", ")}. Never put secret values in it; list them in env.`,
     properties: {
       requestId: { type: "string", format: "uuid" },
       spec: { type: "object" },
@@ -467,6 +469,7 @@ async function executeTool(
   ctx: CallContext,
   waiter: ExecSubscriber | undefined,
   sshGatewayHost: string | null,
+  operatorQuota?: Partial<Quota> | null,
 ): Promise<AgentToolResult> {
   if (containsSecret(JSON.stringify(args)))
     return { ok: false, message: SECRET_GUARD_COPY };
@@ -516,7 +519,7 @@ async function executeTool(
           inArray(schema.serverRequests.status, [...QUOTA_HOLDING_STATUSES]),
         ),
       );
-    const quota = TIER_QUOTAS[user.tier];
+    const quota = quotaForUser(user, operatorQuota);
     const used = held.reduce(
       (a, r) => ({
         cpu: a.cpu + r.cpu,
@@ -729,9 +732,9 @@ async function executeTool(
     if (!waiter)
       return { ok: false, message: "I can't read settings right now." };
     const read = await Effect.runPromise(
-      Effect.either(
-        getGameConfig(waiter, { user, requestId: box.id }),
-      ).pipe(Effect.provide(DatabaseLive(db))),
+      Effect.either(getGameConfig(waiter, { user, requestId: box.id })).pipe(
+        Effect.provide(DatabaseLive(db)),
+      ),
     );
     if (read._tag === "Left")
       return {
@@ -740,7 +743,9 @@ async function executeTool(
           "I couldn't read the settings. The server may be stopped or still setting up.",
       };
     const secretKeys = new Set(
-      spec.fields.filter((f) => f.type === "string" && f.secret).map((f) => f.key),
+      spec.fields
+        .filter((f) => f.type === "string" && f.secret)
+        .map((f) => f.key),
     );
     return {
       ok: true,
@@ -961,6 +966,7 @@ export async function agentTurn(
             ctx,
             config.waiter,
             config.sshGatewayHost ?? null,
+            config.operatorQuota,
           );
         } catch {
           result = {

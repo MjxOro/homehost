@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import type { Quota } from "@homehost/shared";
 
 const devDesktopTicketSecret = randomBytes(32).toString("base64");
 
@@ -80,6 +81,10 @@ export interface ApiEnv {
    * where no gateway serves this database.
    */
   sshGatewayHost: string | null;
+  /** Optional operator-only quota overrides; unset fields fall back to tier defaults. */
+  operatorQuota: Partial<Quota> | null;
+  /** Optional operator-only bearer exec concurrency override; null uses the default cap. */
+  operatorExecConcurrency: number | null;
 }
 
 // Lowercase DNS name with at least two labels; it is shown verbatim in an
@@ -101,6 +106,43 @@ function httpOrigin(raw: string, name: string): string {
 }
 
 const CONCIERGE_DAILY_CAP_MAX = 1000;
+
+function parseOptionalInt(
+  name: string,
+  min: number,
+  max: number,
+): number | null {
+  const raw = process.env[name]?.trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(
+      `${name} must be an integer from ${min} to ${max}, got ${raw}`,
+    );
+  }
+  return n;
+}
+
+function parseOperatorQuota(): Partial<Quota> | null {
+  const servers = parseOptionalInt("OPERATOR_QUOTA_SERVERS", 1, 1000);
+  const cpu = parseOptionalInt("OPERATOR_QUOTA_CPU", 1, 4096);
+  const memoryMb = parseOptionalInt("OPERATOR_QUOTA_MEMORY_MB", 1, 16_777_216);
+  const diskGb = parseOptionalInt("OPERATOR_QUOTA_DISK_GB", 1, 1_048_576);
+  if (
+    servers === null &&
+    cpu === null &&
+    memoryMb === null &&
+    diskGb === null
+  ) {
+    return null;
+  }
+  return {
+    ...(servers !== null ? { servers } : {}),
+    ...(cpu !== null ? { cpu } : {}),
+    ...(memoryMb !== null ? { memoryMb } : {}),
+    ...(diskGb !== null ? { diskGb } : {}),
+  };
+}
 
 /** Showcase boot gates. Throws instead of booting when unsafe. */
 export function getEnv(): ApiEnv {
@@ -168,7 +210,15 @@ export function getEnv(): ApiEnv {
     throw new Error(
       `SSH_GATEWAY_HOST must be a lowercase DNS name, got ${sshGatewayHost}`,
     );
+  const operatorQuota = parseOperatorQuota();
+  const operatorExecConcurrency = parseOptionalInt(
+    "OPERATOR_EXEC_CONCURRENCY",
+    1,
+    64,
+  );
   return {
+    operatorQuota,
+    operatorExecConcurrency,
     sshGatewayHost,
     buildSha: process.env.BUILD_SHA || null,
     shutdownDrainMs,

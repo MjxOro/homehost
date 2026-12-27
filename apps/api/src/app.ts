@@ -20,7 +20,6 @@ import {
   RECIPES,
   SuggestBody,
   TECHNICAL_LEVELS,
-  TIER_QUOTAS,
   gameAddressOf,
   containsSecret,
   SECRET_GUARD_COPY,
@@ -34,6 +33,7 @@ import type {
   DesktopSessionResponse,
   AdminSshSessionsResponse,
   PortalUser,
+  Quota,
   ServerRequest,
   SessionResponse,
   SshGatewayBan,
@@ -56,6 +56,7 @@ import {
   createRequest,
   decideRequest,
   GPU_HOLDING,
+  quotaForUser,
   readDesktopSession,
   readInstancePassword,
   retryProvision,
@@ -396,6 +397,10 @@ export interface BuildAppOptions {
   dnsResolver?: DnsResolver;
   /** SSH gateway hostname shown in ServerRequest.sshGateway; defaults from env. */
   sshGatewayHost?: string | null;
+  /** Optional operator-only quota overrides; defaults from env. */
+  operatorQuota?: Partial<Quota> | null;
+  /** Optional operator-only bearer exec concurrency override; defaults from env. */
+  operatorExecConcurrency?: number | null;
 }
 
 interface Session {
@@ -678,6 +683,12 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
     opts?.sshGatewayHost !== undefined
       ? opts.sshGatewayHost
       : env.sshGatewayHost;
+  const operatorQuota =
+    opts?.operatorQuota !== undefined ? opts.operatorQuota : env.operatorQuota;
+  const operatorExecConcurrency =
+    opts?.operatorExecConcurrency !== undefined
+      ? opts.operatorExecConcurrency
+      : env.operatorExecConcurrency;
   const serializeRequest = (r: RequestRow) =>
     toServerRequest(r, sshGatewayHost);
   const dns = opts?.dnsResolver ?? createDohResolver();
@@ -1026,6 +1037,8 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
     version: env.buildSha ?? "dev",
     baseDomain,
     sshGatewayHost,
+    operatorQuota,
+    operatorExecConcurrency,
   });
 
   // Managed services and game settings: owner-only panel operations that run
@@ -1417,6 +1430,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
           ...agentChat,
           waiter: execWaiter,
           sshGatewayHost,
+          operatorQuota,
         }),
       );
     },
@@ -1677,7 +1691,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
       .where(GPU_HOLDING);
     return {
       user: session.user,
-      quota: { ...TIER_QUOTAS[session.user.tier] },
+      quota: quotaForUser(session.user, operatorQuota),
       usage,
       gpu: { used: gpuHeld?.n ?? 0, limit: GPU_SERVER_LIMIT },
       requests: requests.map(serializeRequest),
@@ -1770,6 +1784,7 @@ export function buildApp(opts?: BuildAppOptions): FastifyInstance {
             recipeId !== null &&
             RECIPES[recipeId].eula !== null &&
             parsed.data.eulaAccepted === true,
+          operatorQuota,
         }),
       ),
     );
