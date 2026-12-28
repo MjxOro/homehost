@@ -26,16 +26,18 @@ const ipv6Nameservers = "2606:4700:4700::1111 2001:4860:4860::8888"
 
 // resource matches one VM/CT entry from GET /api2/json/cluster/resources?type=vm.
 type resource struct {
-	ID       string `json:"id"`
-	Type     string `json:"type"` // "qemu" or "lxc"
-	Node     string `json:"node"`
-	VMID     int    `json:"vmid"`
-	Name     string `json:"name"`
-	Pool     string `json:"pool"`
-	Status   string `json:"status"`
-	Template int    `json:"template"`
-	Tags     string `json:"tags"`
-	MaxDisk  int64  `json:"maxdisk"`
+	ID       string  `json:"id"`
+	Type     string  `json:"type"` // "qemu" or "lxc"
+	Node     string  `json:"node"`
+	VMID     int     `json:"vmid"`
+	Name     string  `json:"name"`
+	Pool     string  `json:"pool"`
+	Status   string  `json:"status"`
+	Template int     `json:"template"`
+	Tags     string  `json:"tags"`
+	MaxDisk  int64   `json:"maxdisk"`
+	MaxMem   int64   `json:"maxmem"`
+	MaxCPU   float64 `json:"maxcpu"`
 }
 
 // hasTag reports whether Proxmox's tag list contains want as an exact token.
