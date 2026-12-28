@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/MjxOro/homehost/apps/worker/internal/proxmox"
 	"github.com/MjxOro/homehost/apps/worker/internal/worker"
 )
 
@@ -978,5 +979,201 @@ func TestProxmoxTLSInsecureWarningAndNoSecretLeak(t *testing.T) {
 		if strings.Contains(out, keyBodySnippet) {
 			t.Fatal("failure output leaked private key material")
 		}
+	}
+}
+
+func writeExtraNodesFile(t *testing.T, dir, content string, mode os.FileMode) string {
+	t.Helper()
+	f, err := os.CreateTemp(dir, "extra-nodes-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := f.Name()
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestProxmoxExtraNodesFileValid(t *testing.T) {
+	dir := t.TempDir()
+	baseEnv, primarySecret := baseProxmoxEnv(t, dir)
+	extraSecret := randomToken(t)
+	extraSecretPath := writeSecretFile(t, dir, "gaming-token.secret", extraSecret+"\n", 0o600)
+	extraNodesJSON := fmt.Sprintf(`[
+		{
+			"apiUrl": "https://gaming.example.internal:8006",
+			"node": "gaming-pve",
+			"tokenSecretFile": %q,
+			"storage": "local-lvm",
+			"gpu": true,
+			"maxMemoryMb": 12288,
+			"weight": 2,
+			"templates": {"homehost/ubuntu-24.04/container": "gaming-ct"}
+		}
+	]`, extraSecretPath)
+	extraFile := writeExtraNodesFile(t, dir, extraNodesJSON, 0o600)
+
+	env := maps.Clone(baseEnv)
+	env["PROXMOX_EXTRA_NODES_FILE"] = extraFile
+	env["PROXMOX_GPU"] = "true"
+	env["PROXMOX_MAX_MEMORY_MB"] = "16384"
+	env["PROXMOX_WEIGHT"] = "2"
+
+	var logs bytes.Buffer
+	rt, _, err := openRuntime(mapGetenv(env), "prod", netip.Addr{}, stubHostKeys, log.New(&logs, "", 0), nil)
+	if err != nil {
+		t.Fatalf("openRuntime with extra nodes: %v", err)
+	}
+	if _, ok := rt.(*proxmox.Pool); !ok {
+		t.Fatalf("runtime type = %T, want *proxmox.Pool", rt)
+	}
+	if rt.Capabilities().Name != "proxmox" {
+		t.Fatalf("Capabilities().Name = %q, want proxmox", rt.Capabilities().Name)
+	}
+	logText := logs.String()
+	for _, want := range []string{
+		"proxmox pool node: name=pve1 gpu=true maxMemoryMb=16384 weight=2",
+		"proxmox pool node: name=gaming-pve gpu=true maxMemoryMb=12288 weight=2",
+	} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("logs = %q, want %q", logText, want)
+		}
+	}
+	for _, sensitive := range []string{primarySecret, extraSecret} {
+		if strings.Contains(logText, sensitive) {
+			t.Fatal("logs leaked a token secret")
+		}
+	}
+
+	t.Run("single node stays a plain client when file unset", func(t *testing.T) {
+		env := maps.Clone(baseEnv)
+		env["PROXMOX_GPU"] = "not-a-bool" // ignored in single-node mode
+		rt, _, err := openRuntime(mapGetenv(env), "prod", netip.Addr{}, stubHostKeys, log.New(&bytes.Buffer{}, "", 0), nil)
+		if err != nil {
+			t.Fatalf("openRuntime single-node: %v", err)
+		}
+		if _, ok := rt.(*proxmox.Client); !ok {
+			t.Fatalf("single-node runtime type = %T, want *proxmox.Client", rt)
+		}
+	})
+}
+
+func TestProxmoxExtraNodesFileRejected(t *testing.T) {
+	dir := t.TempDir()
+	baseEnv, primarySecret := baseProxmoxEnv(t, dir)
+	extraSecret := randomToken(t)
+	validExtraSecret := writeSecretFile(t, dir, "gaming-valid.secret", extraSecret+"\n", 0o600)
+	extra0644 := writeSecretFile(t, dir, "gaming-0644.secret", extraSecret+"\n", 0o644)
+	extraEmpty := writeSecretFile(t, dir, "gaming-empty.secret", " \n", 0o600)
+
+	validNodeJSON := func(overrides string) string {
+		body := fmt.Sprintf(`"apiUrl":"https://gaming.example.internal:8006","node":"gaming-pve","tokenSecretFile":%q,"storage":"local-lvm"`, validExtraSecret)
+		if overrides != "" {
+			body += "," + overrides
+		}
+		return "[{" + body + "}]"
+	}
+
+	validFile := writeExtraNodesFile(t, dir, validNodeJSON(""), 0o600)
+	symlinkFile := filepath.Join(dir, "extra-nodes-link.json")
+	if err := os.Symlink(validFile, symlinkFile); err != nil {
+		t.Fatal(err)
+	}
+	file0644 := writeSecretFile(t, dir, "extra-0644.json", validNodeJSON(""), 0o644)
+	invalidJSON := writeSecretFile(t, dir, "extra-bad.json", "{not json", 0o600)
+	emptyArray := writeSecretFile(t, dir, "extra-empty-array.json", "[]", 0o600)
+
+	// A second extra file for cases where the extra node spec itself is valid
+	// but its token secret file is unsafe.
+	badSecretFile := writeExtraNodesFile(t, dir, fmt.Sprintf(
+		`[{"apiUrl":"https://gaming.example.internal:8006","node":"gaming-pve","tokenSecretFile":%q,"storage":"local-lvm"}]`,
+		extra0644,
+	), 0o600)
+	emptySecretFile := writeExtraNodesFile(t, dir, fmt.Sprintf(
+		`[{"apiUrl":"https://gaming.example.internal:8006","node":"gaming-pve","tokenSecretFile":%q,"storage":"local-lvm"}]`,
+		extraEmpty,
+	), 0o600)
+	dupNodeFile := writeExtraNodesFile(t, dir, fmt.Sprintf(
+		`[{"apiUrl":"https://gaming.example.internal:8006","node":"pve1","tokenSecretFile":%q,"storage":"local-lvm"}]`,
+		validExtraSecret,
+	), 0o600)
+	dupExtraFile := writeExtraNodesFile(t, dir, fmt.Sprintf(
+		`[
+			{"apiUrl":"https://a.example.internal:8006","node":"gaming-pve","tokenSecretFile":%q,"storage":"local-lvm"},
+			{"apiUrl":"https://b.example.internal:8006","node":"gaming-pve","tokenSecretFile":%q,"storage":"local-lvm"}
+		]`, validExtraSecret, validExtraSecret,
+	), 0o600)
+	rootTokenFile := writeExtraNodesFile(t, dir, validNodeJSON(`"tokenId":"root@pam!worker"`), 0o600)
+	missingAPIURLFile := writeExtraNodesFile(t, dir, fmt.Sprintf(
+		`[{"node":"gaming-pve","tokenSecretFile":%q,"storage":"local-lvm"}]`, validExtraSecret,
+	), 0o600)
+	missingStorageFile := writeExtraNodesFile(t, dir, fmt.Sprintf(
+		`[{"apiUrl":"https://gaming.example.internal:8006","node":"gaming-pve","tokenSecretFile":%q}]`, validExtraSecret,
+	), 0o600)
+	missingTokenFile := writeExtraNodesFile(t, dir,
+		`[{"apiUrl":"https://gaming.example.internal:8006","node":"gaming-pve","storage":"local-lvm"}]`, 0o600)
+	bothTokenFormsFile := writeExtraNodesFile(t, dir, fmt.Sprintf(
+		`[{"apiUrl":"https://gaming.example.internal:8006","node":"gaming-pve","tokenSecretFile":%q,"tokenSecret":%q,"storage":"local-lvm"}]`,
+		validExtraSecret, extraSecret,
+	), 0o600)
+
+	cases := []struct {
+		name      string
+		extraFile string
+		env       map[string]string
+		wantInErr string
+	}{
+		{name: "insecure file permissions 0644", extraFile: file0644, wantInErr: "insecure permissions"},
+		{name: "extra nodes file symlink", extraFile: symlinkFile, wantInErr: "not a symlink"},
+		{name: "invalid JSON", extraFile: invalidJSON, wantInErr: "PROXMOX_EXTRA_NODES_FILE"},
+		{name: "empty array", extraFile: emptyArray, wantInErr: "contains no nodes"},
+		{name: "duplicate primary node name", extraFile: dupNodeFile, wantInErr: "duplicate node name"},
+		{name: "duplicate extra node names", extraFile: dupExtraFile, wantInErr: "duplicate node name"},
+		{name: "root@pam token rejected", extraFile: rootTokenFile, wantInErr: "root@pam"},
+		{name: "missing apiUrl", extraFile: missingAPIURLFile, wantInErr: "apiUrl"},
+		{name: "missing storage", extraFile: missingStorageFile, wantInErr: "storage"},
+		{name: "missing token", extraFile: missingTokenFile, wantInErr: "tokenSecretFile or tokenSecret"},
+		{name: "both token forms", extraFile: bothTokenFormsFile, wantInErr: "cannot both be set"},
+		{name: "extra token file 0644", extraFile: badSecretFile, wantInErr: "insecure permissions"},
+		{name: "extra token file empty", extraFile: emptySecretFile, wantInErr: "is empty"},
+		{name: "malformed PROXMOX_GPU", extraFile: validFile, env: map[string]string{"PROXMOX_GPU": "maybe"}, wantInErr: "PROXMOX_GPU"},
+		{name: "malformed PROXMOX_MAX_MEMORY_MB", extraFile: validFile, env: map[string]string{"PROXMOX_MAX_MEMORY_MB": "lots"}, wantInErr: "PROXMOX_MAX_MEMORY_MB"},
+		{name: "negative PROXMOX_MAX_MEMORY_MB", extraFile: validFile, env: map[string]string{"PROXMOX_MAX_MEMORY_MB": "-1"}, wantInErr: "must be >= 0"},
+		{name: "malformed PROXMOX_WEIGHT", extraFile: validFile, env: map[string]string{"PROXMOX_WEIGHT": "heavy"}, wantInErr: "PROXMOX_WEIGHT"},
+		{name: "negative PROXMOX_WEIGHT", extraFile: validFile, env: map[string]string{"PROXMOX_WEIGHT": "-2"}, wantInErr: "must be >= 0"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := maps.Clone(baseEnv)
+			env["PROXMOX_EXTRA_NODES_FILE"] = tc.extraFile
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			var logs bytes.Buffer
+			_, _, err := openRuntime(mapGetenv(env), "prod", netip.Addr{}, stubHostKeys, log.New(&logs, "", 0), nil)
+			if err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantInErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantInErr)
+			}
+			for _, sensitive := range []string{primarySecret, extraSecret} {
+				if strings.Contains(err.Error(), sensitive) {
+					t.Fatalf("%s: error leaked token secret", tc.name)
+				}
+				if strings.Contains(logs.String(), sensitive) {
+					t.Fatalf("%s: logs leaked token secret", tc.name)
+				}
+			}
+		})
 	}
 }

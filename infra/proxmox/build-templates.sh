@@ -555,10 +555,11 @@ EOF
   unused_vol="$(qm config "$stage_vmid" | awk '/^unused0:/ {print $2; exit}')"
   [[ -n "$unused_vol" ]] || die "VM ${stage_vmid}: imported disk not found in unused0"
 
-  qm set "$stage_vmid" \
-    --scsi0 "${unused_vol},discard=on,iothread=1,ssd=1" \
-    --boot order=scsi0 \
-    --ide2 "${PVE_ISO_STORAGE}:iso/${seed_name},media=cdrom" >/dev/null
+  # Set scsi0, ide2, and boot order in separate calls: PVE 9 rewrites boot
+  # order to net0;ide2 when --scsi0/--ide2/--boot are combined in one qm set.
+  qm set "$stage_vmid" --scsi0 "${unused_vol},discard=on,iothread=1,ssd=1" >/dev/null
+  qm set "$stage_vmid" --ide2 "${PVE_ISO_STORAGE}:iso/${seed_name},media=cdrom" >/dev/null
+  qm set "$stage_vmid" --boot order=scsi0 >/dev/null
 
   qm disk resize "$stage_vmid" scsi0 "${disk_gb}G" >/dev/null
 

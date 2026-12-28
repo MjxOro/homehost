@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -352,6 +353,249 @@ func proxmoxConfigFromEnv(
 	return pveCfg, workerKey, nil
 }
 
+// proxmoxExtraNodeSpec is one entry in the JSON array file referenced by
+// PROXMOX_EXTRA_NODES_FILE. Omitted optional fields inherit from the primary
+// Proxmox node config; shared fields (EnvTag, WorkerSSHKey, HostKeys,
+// TenantCIDR, ExcludeIP) are always inherited and never accepted from the file.
+type proxmoxExtraNodeSpec struct {
+	APIURL          string            `json:"apiUrl"`
+	Node            string            `json:"node"`
+	TokenID         string            `json:"tokenId"`
+	TokenSecretFile string            `json:"tokenSecretFile"`
+	TokenSecret     string            `json:"tokenSecret"`
+	CACertFile      string            `json:"caCertFile"`
+	TLSInsecure     *bool             `json:"tlsInsecure"`
+	Storage         string            `json:"storage"`
+	Bridge          string            `json:"bridge"`
+	VLANTag         *int              `json:"vlanTag"`
+	VMIDMin         *int              `json:"vmidMin"`
+	VMIDMax         *int              `json:"vmidMax"`
+	FullClone       *bool             `json:"fullClone"`
+	Firewall        *bool             `json:"firewall"`
+	GPU             bool              `json:"gpu"`
+	MaxMemoryMB     int               `json:"maxMemoryMb"`
+	Weight          int               `json:"weight"`
+	Templates       map[string]string `json:"templates"`
+}
+
+// buildProxmoxPool constructs the multi-node pool when
+// PROXMOX_EXTRA_NODES_FILE is set, or returns (nil, nil) for single-node mode.
+// The primary node's optional scheduling attributes come from PROXMOX_GPU,
+// PROXMOX_MAX_MEMORY_MB, and PROXMOX_WEIGHT.
+func buildProxmoxPool(
+	getenv func(string) string,
+	primaryCfg proxmox.Config,
+	primaryClient *proxmox.Client,
+	logger *log.Logger,
+) (*proxmox.Pool, error) {
+	file := strings.TrimSpace(getenv("PROXMOX_EXTRA_NODES_FILE"))
+	if file == "" {
+		return nil, nil
+	}
+
+	primaryGPU, err := envBoolFrom(getenv, "PROXMOX_GPU", false)
+	if err != nil {
+		return nil, err
+	}
+	primaryMaxMem, err := envIntFrom(getenv, "PROXMOX_MAX_MEMORY_MB", 0)
+	if err != nil {
+		return nil, err
+	}
+	if primaryMaxMem < 0 {
+		return nil, fmt.Errorf("PROXMOX_MAX_MEMORY_MB: %d must be >= 0", primaryMaxMem)
+	}
+	primaryWeight, err := envIntFrom(getenv, "PROXMOX_WEIGHT", 1)
+	if err != nil {
+		return nil, err
+	}
+	if primaryWeight < 0 {
+		return nil, fmt.Errorf("PROXMOX_WEIGHT: %d must be >= 0", primaryWeight)
+	}
+
+	nodes := []proxmox.PoolNode{{
+		Client:      primaryClient,
+		GPU:         primaryGPU,
+		MaxMemoryMB: primaryMaxMem,
+		Weight:      primaryWeight,
+	}}
+
+	raw, err := readPrivateFile("PROXMOX_EXTRA_NODES_FILE", file, maxSecretFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	var specs []proxmoxExtraNodeSpec
+	if err := json.Unmarshal(raw, &specs); err != nil {
+		return nil, fmt.Errorf("PROXMOX_EXTRA_NODES_FILE: parse %q: %w", file, err)
+	}
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("PROXMOX_EXTRA_NODES_FILE: %q contains no nodes", file)
+	}
+
+	primaryFirewall := true
+	if primaryCfg.Firewall != nil {
+		primaryFirewall = *primaryCfg.Firewall
+	}
+
+	for i, spec := range specs {
+		label := fmt.Sprintf("PROXMOX_EXTRA_NODES_FILE[%d]", i)
+		apiURL := strings.TrimSpace(spec.APIURL)
+		if apiURL == "" {
+			return nil, fmt.Errorf("%s: apiUrl is required", label)
+		}
+		nodeName := strings.TrimSpace(spec.Node)
+		if nodeName == "" {
+			return nil, fmt.Errorf("%s: node is required", label)
+		}
+		tokenID := strings.TrimSpace(spec.TokenID)
+		if tokenID == "" {
+			tokenID = primaryCfg.TokenID
+		}
+		if strings.HasPrefix(strings.ToLower(tokenID), "root@pam!") {
+			return nil, fmt.Errorf("%s: refusing root@pam API token for node %q", label, nodeName)
+		}
+
+		secretFile := strings.TrimSpace(spec.TokenSecretFile)
+		secretInline := spec.TokenSecret
+		if secretFile != "" && secretInline != "" {
+			return nil, fmt.Errorf("%s: tokenSecretFile and tokenSecret cannot both be set", label)
+		}
+		var tokenSecret string
+		switch {
+		case secretFile != "":
+			secretRaw, err := readPrivateFile(label+" tokenSecretFile", secretFile, maxSecretFileBytes)
+			if err != nil {
+				return nil, err
+			}
+			tokenSecret = strings.TrimSpace(string(secretRaw))
+			if tokenSecret == "" {
+				return nil, fmt.Errorf("%s: tokenSecretFile %q is empty", label, secretFile)
+			}
+		case secretInline != "":
+			if strings.TrimSpace(secretInline) == "" {
+				return nil, fmt.Errorf("%s: tokenSecret is empty", label)
+			}
+			tokenSecret = secretInline
+		default:
+			return nil, fmt.Errorf("%s: tokenSecretFile or tokenSecret is required", label)
+		}
+
+		storage := strings.TrimSpace(spec.Storage)
+		if storage == "" {
+			return nil, fmt.Errorf("%s: storage is required", label)
+		}
+		if spec.MaxMemoryMB < 0 {
+			return nil, fmt.Errorf("%s: maxMemoryMb %d must be >= 0", label, spec.MaxMemoryMB)
+		}
+		if spec.Weight < 0 {
+			return nil, fmt.Errorf("%s: weight %d must be >= 0", label, spec.Weight)
+		}
+
+		bridge := strings.TrimSpace(spec.Bridge)
+		if bridge == "" {
+			bridge = primaryCfg.Bridge
+		}
+		vlanTag := primaryCfg.VLANTag
+		if spec.VLANTag != nil {
+			vlanTag = *spec.VLANTag
+		}
+		vmidMin := primaryCfg.VMIDMin
+		if spec.VMIDMin != nil {
+			vmidMin = *spec.VMIDMin
+		}
+		vmidMax := primaryCfg.VMIDMax
+		if spec.VMIDMax != nil {
+			vmidMax = *spec.VMIDMax
+		}
+		fullClone := primaryCfg.FullClone
+		if spec.FullClone != nil {
+			fullClone = *spec.FullClone
+		}
+		firewall := primaryFirewall
+		if spec.Firewall != nil {
+			firewall = *spec.Firewall
+		}
+		tlsInsecure := primaryCfg.InsecureSkipVerify
+		if spec.TLSInsecure != nil {
+			tlsInsecure = *spec.TLSInsecure
+		}
+		caCertFile := strings.TrimSpace(spec.CACertFile)
+		if caCertFile == "" {
+			caCertFile = primaryCfg.CACertFile
+		}
+		var templates map[string]string
+		if len(primaryCfg.Templates) > 0 {
+			templates = make(map[string]string, len(primaryCfg.Templates))
+			for k, v := range primaryCfg.Templates {
+				templates[k] = v
+			}
+		}
+		for k, v := range spec.Templates {
+			if v == "" {
+				continue
+			}
+			if templates == nil {
+				templates = make(map[string]string)
+			}
+			templates[k] = v
+		}
+
+		if tlsInsecure && logger != nil {
+			logger.Printf("WARNING: %s: tlsInsecure=true disables TLS certificate verification for node %q; never use in production", label, nodeName)
+		}
+
+		cfg := proxmox.Config{
+			APIURL:             apiURL,
+			Node:               nodeName,
+			TokenID:            tokenID,
+			TokenSecret:        tokenSecret,
+			Storage:            storage,
+			Bridge:             bridge,
+			VLANTag:            vlanTag,
+			VMIDMin:            vmidMin,
+			VMIDMax:            vmidMax,
+			CACertFile:         caCertFile,
+			InsecureSkipVerify: tlsInsecure,
+			FullClone:          fullClone,
+			Firewall:           &firewall,
+			EnvTag:             primaryCfg.EnvTag,
+			Templates:          templates,
+			WorkerSSHKey:       primaryCfg.WorkerSSHKey,
+			HostKeys:           primaryCfg.HostKeys,
+			TenantCIDR:         primaryCfg.TenantCIDR,
+			ExcludeIP:          primaryCfg.ExcludeIP,
+		}
+		client, err := proxmox.New(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("%s (node %q): %w", label, nodeName, err)
+		}
+		nodes = append(nodes, proxmox.PoolNode{
+			Client:      client,
+			GPU:         spec.GPU,
+			MaxMemoryMB: spec.MaxMemoryMB,
+			Weight:      spec.Weight,
+		})
+	}
+
+	pool, err := proxmox.NewPool(nodes, logger)
+	if err != nil {
+		return nil, err
+	}
+	if logger != nil {
+		for _, n := range nodes {
+			capDesc := "uncapped"
+			if n.MaxMemoryMB > 0 {
+				capDesc = fmt.Sprintf("maxMemoryMb=%d", n.MaxMemoryMB)
+			}
+			weight := n.Weight
+			if weight <= 0 {
+				weight = 1
+			}
+			logger.Printf("proxmox pool node: name=%s gpu=%t %s weight=%d", n.Client.NodeName(), n.GPU, capDesc, weight)
+		}
+	}
+	return pool, nil
+}
+
 // openRuntime selects and constructs the configured compute provider
 // (WORKER_PROVIDER: "incus" default, or "proxmox").
 func openRuntime(
@@ -393,6 +637,13 @@ func openRuntime(
 		client, err := proxmox.New(pveCfg)
 		if err != nil {
 			return nil, worker.GatewayKey{}, err
+		}
+		pool, err := buildProxmoxPool(getenv, pveCfg, client, logger)
+		if err != nil {
+			return nil, worker.GatewayKey{}, err
+		}
+		if pool != nil {
+			return pool, workerKey, nil
 		}
 		return client, workerKey, nil
 	default:

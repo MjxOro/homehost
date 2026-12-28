@@ -184,6 +184,10 @@ See [`infra/proxmox/worker.proxmox.env.example`](../infra/proxmox/worker.proxmox
 | `PROXMOX_WORKER_SSH_KEY_FILE`    | _(required for LXC)_                 | Mode-`0600` ed25519 private key for LXC SSH/SFTP exec                                                                                                                                                            |
 | `PROXMOX_WORKER_SSH_SOURCE_IP`   | _(required with key)_                | Control-plane IP on `vmbr1` (e.g. `10.10.0.1`), pinned via `from="..."`                                                                                                                                          |
 | `SSH_GATEWAY_SOURCE_IP`          | _(required with SSHGW)_              | Control-plane IP on `vmbr1` (`10.10.0.1`, replacing Incus's `10.0.0.1`)                                                                                                                                          |
+| `PROXMOX_EXTRA_NODES_FILE`       | _(unset)_                            | Mode-`0600` JSON array of extra Proxmox nodes; when set the worker runs a multi-node `proxmox.Pool` (see [Multi-node pool](#multi-node-pool))                                                                      |
+| `PROXMOX_GPU`                    | `false`                              | Primary node scheduling attribute (multi-node only): `true` if it can host GPU LXCs                                                                                                                              |
+| `PROXMOX_MAX_MEMORY_MB`          | `0`                                  | Primary node memory cap for scheduling; `0` means uncapped (ranked with a 64 GiB default capacity)                                                                                                               |
+| `PROXMOX_WEIGHT`                 | `1`                                  | Primary node relative capacity weight when ranking utilization                                                                                                                                                   |
 
 ### Baked templates
 
@@ -193,6 +197,39 @@ See [`infra/proxmox/worker.proxmox.env.example`](../infra/proxmox/worker.proxmox
 | `container-gpu` | `9002`       | `homehost-ubuntu-2404-container-gpu` | `homehost-template` | Same as `container` + `dev0..devN` `/dev/nvidia*` (`uid=0,gid=44,mode=0660`) + host-matched `--no-kernel-modules` NVIDIA userspace libs          |
 | `vm`            | `9003`       | `homehost-ubuntu-2404-vm`            | `homehost-template` | Official SHA256-verified Ubuntu 24.04 cloud image, virtio-scsi, `qemu-guest-agent`, `openssh-server`, cloud-init `ide2`, `fstrim_cloned_disks=1` |
 | `desktop`       | `9004`       | `homehost-ubuntu-2404-desktop-xfce`  | `homehost-template` | Same as `vm` + `xfce4`, `tigervnc-standalone-server`, `dbus-x11`, `ssl-cert`, `websockify`, `xauth`, `sudo`, KasmVNC `1.3.3`                     |
+
+## Multi-node pool
+
+A standalone Proxmox VE node (e.g. a gaming PC with a GPU) can join the pool as an extra scheduling target without clustering it with the primary host. Set `PROXMOX_EXTRA_NODES_FILE` to a mode-`0600` JSON file listing extra nodes; when unset the worker stays a single-node `*proxmox.Client` exactly as before.
+
+```json
+[
+  {
+    "apiUrl": "https://<pve-secondary-host>:8006",
+    "node": "<pve-secondary-node>",
+    "tokenSecretFile": "/home/homehost/projects/homehost/infra/private/proxmox-secondary-token.secret",
+    "caCertFile": "/home/homehost/projects/homehost/infra/private/proxmox-secondary-ca.pem",
+    "storage": "local-lvm",
+    "gpu": true,
+    "maxMemoryMb": 12288,
+    "weight": 1,
+    "templates": {
+      "homehost/ubuntu-24.04/container": "homehost-ubuntu-2404-container",
+      "homehost/ubuntu-24.04/container-gpu": "homehost-ubuntu-2404-container-gpu"
+    }
+  }
+]
+```
+
+Each entry requires `apiUrl`, `node`, and `storage`, plus a token (`tokenSecretFile` preferred, or `tokenSecret`; both together are refused) and a least-privilege `HomehostWorker` token on that node — `root@pam!` tokens are refused. Optional fields inherit from the primary config: `tokenId`, `bridge`, `vlanTag`, `vmidMin`, `vmidMax`, `fullClone`, `firewall`, `tlsInsecure`, `caCertFile`, and `templates` (per-node `templates` merge over the primary map). `EnvTag`, `WorkerSSHKey`, `HostKeys`, `TenantCIDR`, and `ExcludeIP` are always shared and cannot be overridden per node. Primary-node scheduling attributes come from `PROXMOX_GPU` / `PROXMOX_MAX_MEMORY_MB` / `PROXMOX_WEIGHT`.
+
+Scheduling and routing:
+
+- `EnsureProject` runs on every node with a 10s per-node timeout and succeeds if at least one node accepts the pool; unreachable nodes are logged and skipped.
+- `Launch` probes all nodes concurrently (one `/cluster/resources?type=vm` call each, needing no extra RBAC), filters to reachable nodes that have the required template and — for `spec.GPU` — `gpu: true`, skips nodes whose running guest memory (`maxmem` of all running non-template guests, including non-Homehost VMs) plus the request exceeds `maxMemoryMb`, and picks the lowest utilization `usedMemMiB / (effectiveCapacity * weight)` (uncapped nodes use a 64 GiB effective capacity). Missing templates on all reachable nodes return `worker.ErrImageMissing`. An instance that already exists on a reachable node is delegated there to keep launch idempotent.
+- All later operations (`Exists`, `State`, `SetPower`, `Delete`, `Exec`, `Run`, `ReadFile`, `WriteFile`) resolve the owning node through an in-memory `project/name` cache (verified with `Exists`), falling back to a scan of all nodes. If a node is unreachable and the guest is not found on the reachable ones, the pool returns the transport error instead of a false `worker.ErrNotFound`.
+
+**Networking:** the standalone node must join the same tenant L2 as the primary host's `vmbr1` — e.g. a VXLAN tunnel or a dedicated VLAN trunk carrying the tenant bridge — so tenant IPv4/IPv6 addresses, the SSH gateway (`from="10.10.0.1"`), and Traefik routes stay reachable regardless of which node hosts a guest. Never attach `vmbr1` to `vmbr0`/the home LAN. Because the standalone node is not in a Proxmox cluster, the worker's blast-radius fence (VMID range + `homehost` tag + project pool) is enforced independently per node by each `Client`.
 
 ## Fresh Proxmox VE setup
 
