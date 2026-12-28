@@ -36,6 +36,10 @@ PVE_BRIDGE="${PVE_BRIDGE:-vmbr1}"
 # Bridge used while baking (must provide DHCPv4 + IPv4 internet egress).
 # Defaults to PVE_BRIDGE; override to vmbr0 if baking before homehost-cp is up.
 PVE_BUILD_BRIDGE="${PVE_BUILD_BRIDGE:-$PVE_BRIDGE}"
+# Space-separated DNS servers for staging LXC containers. Without --nameserver,
+# PVE copies the host's /etc/resolv.conf (often a LAN router IP blocked by
+# homehost_tenant on vmbr1).
+PVE_BUILD_NAMESERVERS="${PVE_BUILD_NAMESERVERS:-1.1.1.1 8.8.8.8}"
 PVE_VLAN_TAG="${PVE_VLAN_TAG:-}"
 # Storage holding LXC vztmpl tarballs and temporary NoCloud seed ISOs.
 PVE_TEMPLATE_STORAGE="${PVE_TEMPLATE_STORAGE:-local}"
@@ -793,6 +797,11 @@ build_lxc_common() {
   ACTIVE_STAGE_KIND="lxc"
   ACTIVE_STAGE_VMID="$stage_vmid"
 
+  local -a ns_args=()
+  if [[ -n "$PVE_BUILD_NAMESERVERS" ]]; then
+    ns_args=(--nameserver "$PVE_BUILD_NAMESERVERS")
+  fi
+
   log "${target_name}: creating staging unprivileged LXC ${stage_vmid}"
   pct create "$stage_vmid" "$LXC_OSTEMPLATE" \
     --hostname "hh-stage-${kind}-$$" \
@@ -804,6 +813,7 @@ build_lxc_common() {
     --swap 0 \
     --rootfs "${PVE_STORAGE}:8" \
     --net0 "name=eth0,bridge=${PVE_BUILD_BRIDGE}${VLAN_OPT},ip=dhcp,firewall=1" \
+    "${ns_args[@]}" \
     --tags "$STAGING_TAG" >/dev/null
 
   if [[ "$with_gpu" -eq 1 ]]; then
